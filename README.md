@@ -1,6 +1,6 @@
 # ReFragmented Linux Toolkit
 
-An unofficial Linux companion utility for .hack//Re-Fragment that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls in a single Python script.
+An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls in a single Python script.
 
 No game executable modifications are required. The toolkit does not distribute the game or its assets.
 
