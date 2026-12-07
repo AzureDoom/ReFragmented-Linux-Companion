@@ -65,7 +65,7 @@ if not a.no_launch or a.check_only:
                 if path.is_symlink():
                     problems.append(f'Linked installation entry: {path}')
     if problems:
-        for problem in problems: print(f'  ERROR: {problem}', file=sys.stderr)
+        for problem in problems[:15]: print(f'  ERROR: {problem}', file=sys.stderr)
         if len(problems) > 15: print(f'  ... plus {len(problems)-15} more.')
         setup_help()
         sys.exit(1)
