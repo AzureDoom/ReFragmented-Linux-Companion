@@ -1,6 +1,3 @@
-Forked from https://github.com/AzureDoom/ReFragmented-Linux-Companion 
-all credit to original author AzureDoom
-
 # ReFragmented Linux Toolkit
 
 An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls in a single Python script.
