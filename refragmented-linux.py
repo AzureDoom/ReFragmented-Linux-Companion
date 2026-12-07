@@ -3,10 +3,10 @@
 import argparse, time, sys, os, subprocess, shutil, shlex, threading, select
 from pathlib import Path
 
-p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--sensitivity', type=float, default=1.0)
-p.add_argument('--invert-y', action='store_true')
-p.add_argument('--title', default='re-fragment')
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--sensitivity',type=float, default=1.0)
+p.add_argument('--invert-y',action='store_true')
+p.add_argument('--title',default='re-fragment')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
 p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
 p.add_argument('--backend', choices=('auto', 'x11', 'evdev'), default='auto',
@@ -14,9 +14,8 @@ p.add_argument('--backend', choices=('auto', 'x11', 'evdev'), default='auto',
 p.add_argument('--no-launch', action='store_true', help='Only run the mouse helper')
 p.add_argument('--check-only', action='store_true', help='Check installation without launching or opening display/input')
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after the Wine prefix exits')
-a = p.parse_args()
-if a.sensitivity <= 0:
-    p.error('sensitivity must be positive')
+a=p.parse_args()
+if a.sensitivity <= 0: p.error('sensitivity must be positive')
 
 prefix = a.wine_prefix.expanduser().absolute()
 install = (a.install_dir or prefix / 'drive_c/Games/Re-Fragmented').expanduser().absolute()
@@ -51,7 +50,7 @@ if not a.no_launch or a.check_only:
     problems = []
 
     try:
-        install.relative_to(prefix / 'drive_c')
+        relative = install.relative_to(prefix / 'drive_c')
         install.resolve().relative_to((prefix / 'drive_c').resolve())
     except ValueError:
         problems.append('Installation must be inside the selected Wine prefix drive_c.')
@@ -68,10 +67,8 @@ if not a.no_launch or a.check_only:
                 if path.is_symlink():
                     problems.append(f'Linked installation entry: {path}')
     if problems:
-        for problem in problems[:15]:
-            print(f'  ERROR: {problem}', file=sys.stderr)
-        if len(problems) > 15:
-            print(f'  ... plus {len(problems)-15} more.')
+        for problem in problems[:15]: print(f'  ERROR: {problem}', file=sys.stderr)
+        if len(problems) > 15: print(f'  ... plus {len(problems)-15} more.')
         setup_help()
         sys.exit(1)
     print('Installation check passed.', flush=True)
@@ -102,10 +99,8 @@ def start_launcher():
     env = os.environ.copy()
     env['WINEPREFIX'] = str(prefix)
     try:
-        proc = subprocess.Popen(
-            ['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],
-            cwd=install, env=env, start_new_session=True
-        )
+        proc = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],
+            cwd=install, env=env, start_new_session=True)
     except OSError as exc:
         p.error(f'Unable to start Wine: {exc}')
     print(f'Launcher started (PID {proc.pid}).', flush=True)
