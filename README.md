@@ -17,7 +17,7 @@ No game executable modifications are required. The toolkit does not distribute t
 
 ## Requirements
 
-- Linux with an X11 desktop session (recommended).
+- Linux with an X11 desktop session (recommended) or Wayland.
 - Python 3 and Python Xlib or Python EvDev.
 - Wine installed and available on your PATH.
 - Your own extracted, functional .hack//Re-Fragment installation.
