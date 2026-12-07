@@ -12,31 +12,67 @@ p.add_argument('--install-dir', type=Path, help='Override the game installation 
 p.add_argument('--no-launch', action='store_true', help='Only run the mouse helper')
 p.add_argument('--check-only', action='store_true', help='Check installation without launching or opening X11')
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after launcher and game exit')
-a = p.parse_args()
+a=p.parse_args()
 if a.sensitivity <= 0: p.error('sensitivity must be positive')
 
 prefix = a.wine_prefix.expanduser().absolute()
 install = (a.install_dir or prefix / 'drive_c/Games/Re-Fragmented').expanduser().absolute()
 executable = install / 'Re-Fragment Launcher.exe'
 
+def setup_help():
+    q = shlex.quote
+    candidates = [Path.cwd(), Path(__file__).resolve().parent,
+                  Path.home() / 'Downloads/Re-Fragmented',
+                  Path.home() / 'Downloads/Client']
+    source = next((x for x in candidates if x != install and
+                   (x / executable.name).is_file()), None)
+    print('\nSetup instructions (run in a terminal):')
+    print(f'export WINEPREFIX={q(str(prefix))}')
+    print(f'mkdir -p {q(str(install))}')
+    if source is not None:
+        print(f'cp -rL {q(str(source) + "/.")} {q(str(install) + "/")}')
+    else:
+        print('# Change this path to the folder containing Re-Fragment Launcher.exe:')
+        print('SOURCE="$HOME/Downloads/Re-Fragmented"')
+        print(f'cp -rL "$SOURCE/." {q(str(install) + "/")}')
+    print('# If this is a new Wine prefix, initialize it with wineboot -u.')
+    print('# Retain your working launcher configuration when copying the game.')
+    print(f'cd {q(str(install))}')
+    print('wine "Re-Fragment Launcher.exe"')
+    print('# Once the launcher works, close it and rerun this script.')
+    print('The copy command dereferences symlinks; it does not delete the original.\n'
+          'If the destination is itself linked, choose a real directory inside drive_c first.')
+
 if not a.no_launch or a.check_only:
     print(f'Checking installation: {install}', flush=True)
     problems = []
+    
     try:
+        relative = install.relative_to(prefix / 'drive_c')
         install.relative_to(prefix / 'drive_c')
         install.resolve().relative_to((prefix / 'drive_c').resolve())
     except ValueError:
         problems.append('Installation must be inside the selected Wine prefix drive_c.')
+    for path in (install, *install.parents):
+        if path.is_symlink():
+            problems.append(f'Linked directory: {path}')
     for path in (executable, install / 'Data/Re-Fragment.exe'):
         if not path.is_file():
             problems.append(f'Missing required file: {path}')
+        if install.is_dir():
+            for folder, dirs, files in os.walk(install, followlinks=False):
+                for name in dirs + files:
+                    path = Path(folder) / name
+                    if path.is_symlink():
+                        problems.append(f'Linked installation entry: {path}')
     if problems:
-        for problem in problems:
-            print(f'  ERROR: {problem}', file=sys.stderr)
+        for problem in problems: print(f'  ERROR: {problem}', file=sys.stderr)
+        if len(problems) > 15: print(f'  ... plus {len(problems)-15} more.')
+        setup_help()
         sys.exit(1)
     print('Installation check passed.', flush=True)
     if not shutil.which('wine'):
-        p.error('Wine not found in PATH.')
+        p.error('Wine not found in PATH. Install Wine first, then rerun this script.')
     if a.check_only:
         sys.exit(0)
 
@@ -132,8 +168,7 @@ if not a.no_launch:
     env = os.environ.copy()
     env['WINEPREFIX'] = str(prefix)
     try:
-        launcher = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],cwd=install, env=env, start_new_session=True
-        )
+        launcher = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],cwd=install, env=env, start_new_session=True)
     except OSError as exc:
         ui.close()
         p.error(f'Unable to start Wine: {exc}')
