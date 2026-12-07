@@ -87,7 +87,7 @@ try:
         name='ReFragmented-Virtual-Keyboard'
     )
 except PermissionError:
-    p.error('Permission denied opening /dev/uinput. Run the udev/input group setup and log out/back in.')
+    p.error('Permission denied opening /dev/uinput. Run the udev/input group setup and log out/back in, or restart.')
 
 mice = []
 keyboards = []
