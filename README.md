@@ -105,6 +105,8 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--check-only` | Validate installation and Wine availability without opening X11 or launching | Off |
 | `--title TEXT` | Case-insensitive game window title substring | `re-fragment` |
 | `--help` | Display available arguments | — |
+| `--no-auto-exit` | Keep running after the Wine prefix exits | — |
+| `--backend evdev` | force evdev backend if not detected | — |
 
 Examples:
 
