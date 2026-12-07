@@ -3,18 +3,17 @@
 import argparse, time, sys, os, subprocess, shutil, threading, select
 from pathlib import Path
 
-p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--sensitivity', type=float, default=1.0)
-p.add_argument('--invert-y', action='store_true')
-p.add_argument('--title', default='re-fragment')
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--sensitivity',type=float,default=1.0)
+p.add_argument('--invert-y',action='store_true')
+p.add_argument('--title',default='re-fragment')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
 p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
 p.add_argument('--no-launch', action='store_true', help='Only run the mouse helper')
-p.add_argument('--check-only', action='store_true', help='Check installation without launching')
+p.add_argument('--check-only', action='store_true', help='Check installation without launching or opening X11')
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after launcher and game exit')
 a = p.parse_args()
-if a.sensitivity <= 0:
-    p.error('sensitivity must be positive')
+if a.sensitivity <= 0: p.error('sensitivity must be positive')
 
 prefix = a.wine_prefix.expanduser().absolute()
 install = (a.install_dir or prefix / 'drive_c/Games/Re-Fragmented').expanduser().absolute()
@@ -133,9 +132,7 @@ if not a.no_launch:
     env = os.environ.copy()
     env['WINEPREFIX'] = str(prefix)
     try:
-        launcher = subprocess.Popen(
-            ['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],
-            cwd=install, env=env, start_new_session=True
+        launcher = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],cwd=install, env=env, start_new_session=True
         )
     except OSError as exc:
         ui.close()
@@ -148,6 +145,8 @@ print('EVDEV MODE ACTIVE: Focus the game and press F8 to toggle mouse look.', fl
 
 all_devs = {dev.fd: dev for dev in mice + keyboards}
 space_down = False
+
+print('Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.',flush=True)
 
 try:
     while True:
