@@ -18,7 +18,7 @@ No game executable modifications are required. The toolkit does not distribute t
 ## Requirements
 
 - Linux with an X11 desktop session (recommended).
-- Python 3 and Python Xlib.
+- Python 3 and Python Xlib or Python EvDev.
 - Wine installed and available on your PATH.
 - Your own extracted, functional .hack//Re-Fragment installation.
 
@@ -165,3 +165,5 @@ reboot computer for new udev rule. then run new script, after script.
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 
 from here your good to go
+
+Security note: Adding your user to the input group grants read/write access to all raw input devices (/dev/input/*) across your desktop session, not just while the game is running. Only configure this if you intend to use the evdev backend on Wayland.
