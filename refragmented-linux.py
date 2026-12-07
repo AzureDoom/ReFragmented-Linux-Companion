@@ -46,10 +46,9 @@ def setup_help():
 if not a.no_launch or a.check_only:
     print(f'Checking installation: {install}', flush=True)
     problems = []
-    
+
     try:
         relative = install.relative_to(prefix / 'drive_c')
-        install.relative_to(prefix / 'drive_c')
         install.resolve().relative_to((prefix / 'drive_c').resolve())
     except ValueError:
         problems.append('Installation must be inside the selected Wine prefix drive_c.')
@@ -59,12 +58,12 @@ if not a.no_launch or a.check_only:
     for path in (executable, install / 'Data/Re-Fragment.exe'):
         if not path.is_file():
             problems.append(f'Missing required file: {path}')
-        if install.is_dir():
-            for folder, dirs, files in os.walk(install, followlinks=False):
-                for name in dirs + files:
-                    path = Path(folder) / name
-                    if path.is_symlink():
-                        problems.append(f'Linked installation entry: {path}')
+    if install.is_dir():
+        for folder, dirs, files in os.walk(install, followlinks=False):
+            for name in dirs + files:
+                path = Path(folder) / name
+                if path.is_symlink():
+                    problems.append(f'Linked installation entry: {path}')
     if problems:
         for problem in problems: print(f'  ERROR: {problem}', file=sys.stderr)
         if len(problems) > 15: print(f'  ... plus {len(problems)-15} more.')
@@ -168,7 +167,7 @@ if not a.no_launch:
     env = os.environ.copy()
     env['WINEPREFIX'] = str(prefix)
     try:
-        launcher = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],cwd=install, env=env, start_new_session=True)
+        launcher = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name], cwd=install, env=env, start_new_session=True)
     except OSError as exc:
         ui.close()
         p.error(f'Unable to start Wine: {exc}')
