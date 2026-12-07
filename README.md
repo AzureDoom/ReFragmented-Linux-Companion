@@ -1,5 +1,5 @@
 Forked from https://github.com/AzureDoom/ReFragmented-Linux-Companion 
-all creadit to origional author AzureDoom
+all credit to original author AzureDoom
 
 # ReFragmented Linux Toolkit
 
