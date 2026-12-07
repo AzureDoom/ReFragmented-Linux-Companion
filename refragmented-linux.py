@@ -175,7 +175,7 @@ if not a.no_launch:
     if not a.no_auto_exit:
         threading.Thread(target=watch_wine, args=(env,), daemon=True).start()
 
-print('EVDEV MODE ACTIVE: Focus the game and press F8 to toggle mouse look.', flush=True)
+print('EVDEV MODE ACTIVE', flush=True)
 
 all_devs = {dev.fd: dev for dev in mice + keyboards}
 space_down = False
