@@ -1,3 +1,6 @@
+Forked from https://github.com/AzureDoom/ReFragmented-Linux-Companion 
+all creadit to origional author AzureDoom
+
 # ReFragmented Linux Toolkit
 
 An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls in a single Python script.
@@ -25,7 +28,7 @@ No game executable modifications are required. The toolkit does not distribute t
 On Ubuntu or Debian install the Python dependency with:
 
 ```bash
-sudo apt install python3 python3-xlib
+sudo apt install -y python3 python3-xlib python3-evdev
 ```
 
 On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Native Wayland is not supported; XWayland may work but mouse capture is not guaranteed.
@@ -149,3 +152,19 @@ Bug reports and improvements are welcome. When reporting a problem, include your
 ## Disclaimer
 
 This is an unofficial community utility and is not affiliated with the developers or rights holders of .hack or Re-Fragment. Game files and required runtimes are not included. Compatibility may vary with Wine versions and desktop environments.
+
+## Extra Steps by XeroOmega
+Script now auto exits when game closes
+For My edit add this udev rule for wayland
+
+sudo usermod -aG input yourusername
+
+echo 'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-uinput.rules
+
+sudo udevadm control --reload-rules && sudo udevadm trigger
+
+reboot computer for new udev rule. then run new script, after script.
+
+WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
+
+from here your good to go
