@@ -99,6 +99,7 @@ def start_launcher():
         return None
     env = os.environ.copy()
     env['WINEPREFIX'] = str(prefix)
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     try:
         proc = subprocess.Popen(['wine', 'C:\\' + str(install.relative_to(prefix / 'drive_c')).replace('/', '\\') + '\\' + executable.name],
             cwd=install, env=env, start_new_session=True)
