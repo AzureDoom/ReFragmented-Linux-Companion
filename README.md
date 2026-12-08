@@ -13,22 +13,22 @@ No game executable modifications are required. The toolkit does not distribute t
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
 - Installation validation, symbolic link detection, and guided setup commands.
-- Dependency checks for Wine, Python Xlib, and X11 XTEST support.
+- Dependency checks for Wine, Python Xlib, Pythpn evdev and X11 XTEST support.
 
 ## Requirements
 
-- Linux with an X11 desktop session (recommended).
-- Python 3 and Python Xlib.
+- Linux with an X11 desktop session (recommended) or Wayland.
+- Python 3 and Python Xlib or Python EvDev.
 - Wine installed and available on your PATH.
 - Your own extracted, functional .hack//Re-Fragment installation.
 
 On Ubuntu or Debian install the Python dependency with:
 
 ```bash
-sudo apt install python3 python3-xlib
+sudo apt install -y python3 python3-xlib python3-evdev
 ```
 
-On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Native Wayland is not supported; XWayland may work but mouse capture is not guaranteed.
+On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Wayland is supported with evdev; XWayland may work but mouse capture is not guaranteed.
 
 ## Quick start
 
@@ -105,7 +105,9 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--check-only` | Validate installation and Wine availability without opening X11 or launching | Off |
 | `--title TEXT` | Case-insensitive game window title substring | `re-fragment` |
 | `--help` | Display available arguments | — |
-
+| `--no-auto-exit` | Keep running after the Wine prefix exits | — |
+| `--backend evdev` | force evdev backend if not detected | auto |
+| `--backend x11` | force x11 backend if not detected | auto |
 Examples:
 
 ```bash
@@ -149,3 +151,37 @@ Bug reports and improvements are welcome. When reporting a problem, include your
 ## Disclaimer
 
 This is an unofficial community utility and is not affiliated with the developers or rights holders of .hack or Re-Fragment. Game files and required runtimes are not included. Compatibility may vary with Wine versions and desktop environments.
+
+## Extra Steps by XeroOmega
+Script now auto exits when game closes
+
+For Evdev
+Grant input Group Access Only to refragmented-linux.py
+
+Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
+```bash
+echo "$USER ALL=($USER:input) NOPASSWD: /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py, /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py *" | sudo tee /etc/sudoers.d/refragmented
+```
+```bash
+sudo chmod 0440 /etc/sudoers.d/refragmented
+```
+```bash
+sudo visudo -c
+```
+(Make sure visudo -c reports refragmented parsed OK.)
+
+Launch with:
+```bash
+sudo -u "$USER" -g input /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py
+```
+NOTE: toggling evdev (with f8) disables all custom controls(but still allows normal controls in game) Game controllers are unaffected and function in either mode. you may need to adjust your sensitivity.
+
+```bash
+WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
+```
+from here your good to go
+
+> **Security notes for `sudoers`:**
+> * **Does not run as `root`:** `sudo -u "$USER" -g input` keeps your normal user UID and only attaches the `input` group to this single process, isolating raw input access from browsers and other desktop apps.
+> * **Protect script ownership:** Because `NOPASSWD` allows executing `/path/to/refragmented-linux.py` with `input` privileges without a password prompt, ensure the script and its parent directory are owned by your user and **not** world-writable (`chmod 755`), otherwise any process able to modify the script could gain `input` group access.
+> * **Wildcard arguments (`*`):** Including the `*` entry allows passing CLI flags (such as `--sensitivity` or `--invert-y`). Remove the `*` rule if you want `sudo` to enforce zero arguments.
