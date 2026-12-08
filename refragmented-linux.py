@@ -4,7 +4,7 @@ import argparse, time, sys, os, subprocess, shutil, shlex, threading, select
 from pathlib import Path
 
 p=argparse.ArgumentParser(description=__doc__)
-p.add_argument('--sensitivity',type=float, default=1.0)
+p.add_argument('--sensitivity',type=float,default=1.0)
 p.add_argument('--invert-y',action='store_true')
 p.add_argument('--title',default='re-fragment')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
@@ -159,18 +159,16 @@ def run_x11():
                 break
             if launcher is not None:
                 launcher.poll()
-            w = focused()
-            bitmap = d.query_keymap()
-            toggle = down('F8', bitmap)
+            w=focused(); bitmap=d.query_keymap(); toggle=down('F8',bitmap)
             now = time.monotonic()
             if toggle:
-                f8_released_at = None
-                pressed = f8_armed
-                f8_armed = False
+                f8_released_at=None
+                pressed=f8_armed
+                f8_armed=False
             else:
                 pressed = False
-                if f8_released_at is None: f8_released_at = now
-                if now - f8_released_at >= 0.25: f8_armed = True
+                if f8_released_at is None: f8_released_at=now
+                if now-f8_released_at >= 0.25: f8_armed=True
             if not w:
                 retry_until=0.
                 release()
@@ -179,16 +177,14 @@ def run_x11():
             elif pressed:
                 if enabled or retry_until:
                     retry_until=0.
-                    release()
-                    buttons=0
-                    d.ungrab_pointer(X.CurrentTime); d.sync(); enabled = False
+                    release(); buttons=0; d.ungrab_pointer(X.CurrentTime); d.sync(); enabled=False
                     print('Mouse look: False', flush=True)
                 else:
                     retry_until=now+3.0
                     next_retry=now
             if w and retry_until and now >= next_retry and f8_armed and not toggle:
-                result = w.grab_pointer(False, X.PointerMotionMask | X.ButtonPressMask | X.ButtonReleaseMask, X.GrabModeAsync, X.GrabModeAsync, w, X.NONE, X.CurrentTime)
-                if result == X.GrabSuccess:
+                result=w.grab_pointer(False, X.PointerMotionMask|X.ButtonPressMask|X.ButtonReleaseMask,X.GrabModeAsync,X.GrabModeAsync,w,X.NONE,X.CurrentTime)
+                if result==X.GrabSuccess:
                     retry_until=0.
                     enabled = True; g = w.get_geometry(); cx=g.width//2; cy=g.height//2; w.warp_pointer(cx,cy); d.sync(); rem = [0., 0.]
                     print('Mouse look: True', flush=True)
