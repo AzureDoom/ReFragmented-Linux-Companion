@@ -186,10 +186,10 @@ def run_x11():
                 result=w.grab_pointer(False, X.PointerMotionMask|X.ButtonPressMask|X.ButtonReleaseMask,X.GrabModeAsync,X.GrabModeAsync,w,X.NONE,X.CurrentTime)
                 if result==X.GrabSuccess:
                     retry_until=0.
-                    enabled = True; g = w.get_geometry(); cx=g.width//2; cy=g.height//2; w.warp_pointer(cx,cy); d.sync(); rem = [0., 0.]
+                    enabled=True; g=w.get_geometry(); cx=g.width//2; cy=g.height//2; w.warp_pointer(cx,cy); d.sync(); rem=[0.,0.]
                     print('Mouse look: True', flush=True)
                 elif result in (X.AlreadyGrabbed, X.GrabFrozen) and now < retry_until:
-                    next_retry = now + 0.1
+                    next_retry=now+0.1
                 else:
                     retry_until=0.
                     print('Pointer grab failed:',result,flush=True)
