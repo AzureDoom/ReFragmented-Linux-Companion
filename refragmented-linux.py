@@ -133,11 +133,11 @@ def run_x11():
     f8_armed = True; f8_released_at=None
     def key(k, on):
         if on == (k in held): return
-        xtest.fake_input(d, X.KeyPress if on else X.KeyRelease, keys[k]); d.sync()
+        xtest.fake_input(d,X.KeyPress if on else X.KeyRelease,keys[k]); d.sync()
         if on: held.add(k)
         else: held.discard(k)
     def release():
-        for k in list(held): key(k, False)
+        for k in list(held): key(k,False)
     def focused():
         try:
             w=d.get_input_focus().focus
