@@ -13,7 +13,7 @@ No game executable modifications are required. The toolkit does not distribute t
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
 - Installation validation, symbolic link detection, and guided setup commands.
-- Dependency checks for Wine, Python Xlib, and X11 XTEST support.
+- Dependency checks for Wine, Python Xlib, Pythpn evdev and X11 XTEST support.
 
 ## Requirements
 
@@ -28,7 +28,7 @@ On Ubuntu or Debian install the Python dependency with:
 sudo apt install -y python3 python3-xlib python3-evdev
 ```
 
-On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Native Wayland is not supported; XWayland may work but mouse capture is not guaranteed.
+On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Wayland is supported with evdev; XWayland may work but mouse capture is not guaranteed.
 
 ## Quick start
 
@@ -106,8 +106,8 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--title TEXT` | Case-insensitive game window title substring | `re-fragment` |
 | `--help` | Display available arguments | — |
 | `--no-auto-exit` | Keep running after the Wine prefix exits | — |
-| `--backend evdev` | force evdev backend if not detected | — |
-
+| `--backend evdev` | force evdev backend if not detected | auto |
+| `--backend x11` | force x11 backend if not detected | auto |
 Examples:
 
 ```bash
