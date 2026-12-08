@@ -154,7 +154,6 @@ This is an unofficial community utility and is not affiliated with the developer
 
 ## Extra Steps by XeroOmega
 Script now auto exits when game closes
-For My edit add this udev 
 
 For Evdev
 Grant input Group Access Only to refragmented-linux.py
