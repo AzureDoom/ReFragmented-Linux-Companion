@@ -148,7 +148,7 @@ def run_x11():
         except Exception: pass
         return None
     def down(k,bitmap):
-        n=keys[k]; return bool(bitmap[n//8] & (1<<(n%8))
+        n=keys[k]; return bool(bitmap[n//8] & (1<<(n%8)))
     launcher = start_launcher()
     if not a.no_launch:
     print('X11 backend active. Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
