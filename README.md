@@ -154,15 +154,18 @@ This is an unofficial community utility and is not affiliated with the developer
 
 ## Extra Steps by XeroOmega
 Script now auto exits when game closes
-For My edit add this udev rule for wayland
+For My edit add this udev 
 
-sudo usermod -aG input yourusername
+For Evdev
+Grant input Group Access Only to refragmented-linux.py
 
-echo 'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-uinput.rules
+Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
 
-sudo udevadm control --reload-rules && sudo udevadm trigger
+echo 'YOURUSERNAME ALL=(YOURUSERNAME:input) NOPASSWD: /usr/bin/python3 /home/YOURUSERNAME/.wine-refragmented/refragmented-linux.py, /usr/bin/python3 /home/YOURUSERNAME/.wine-refragmented/refragmented-linux.py *' | sudo tee /etc/sudoers.d/refragmented
+sudo chmod 0440 /etc/sudoers.d/refragmented
+sudo visudo -c
 
-reboot computer for new udev rule. then run new script, after script.
+(Make sure visudo -c reports parsed OK.)
 
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 
