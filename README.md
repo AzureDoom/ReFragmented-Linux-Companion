@@ -178,3 +178,8 @@ sudo -u "\$USER" -g input /usr/bin/python3 /path/to/refragmented-linux.py
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 ```
 from here your good to go
+
+> **Security notes for `sudoers`:**
+> * **Does not run as `root`:** `sudo -u "$USER" -g input` keeps your normal user UID and only attaches the `input` group to this single process, isolating raw input access from browsers and other desktop apps.
+> * **Protect script ownership:** Because `NOPASSWD` allows executing `/path/to/refragmented-linux.py` with `input` privileges without a password prompt, ensure the script and its parent directory are owned by your user and **not** world-writable (`chmod 755`), otherwise any process able to modify the script could gain `input` group access.
+> * **Wildcard arguments (`*`):** Including the `*` entry allows passing CLI flags (such as `--sensitivity` or `--invert-y`). Remove the `*` rule if you want `sudo` to enforce zero arguments.
