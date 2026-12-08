@@ -139,16 +139,16 @@ def run_x11():
         for k in list(held): key(k, False)
     def focused():
         try:
-            w = d.get_input_focus().focus
-            while hasattr(w, 'get_wm_name') and w.id != root.id:
-                name = w.get_wm_name() or ''
-                if isinstance(name, bytes): name=name.decode(errors='replace')
+            w=d.get_input_focus().focus
+            while hasattr(w,'get_wm_name') and w.id != root.id:
+                name=w.get_wm_name() or ''
+                if isinstance(name,bytes): name=name.decode(errors='replace')
                 if a.title.lower() in name.lower() and 'launcher' not in name.lower(): return w
-                w = w.query_tree().parent
+                w=w.query_tree().parent
         except Exception: pass
         return None
-    def down(k, bitmap):
-        n = keys[k]; return bool(bitmap[n // 8] & (1 << (n % 8)))
+    def down(k,bitmap):
+        n=keys[k]; return bool(bitmap[n//8] & (1<<(n%8))
     launcher = start_launcher()
     if not a.no_launch:
     print('X11 backend active. Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
