@@ -160,16 +160,17 @@ Grant input Group Access Only to refragmented-linux.py
 
 Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
 ```bash
-echo "USER ALL=(USER:input) NOPASSWD: /usr/bin/python3 /path/to/refragmented-linux.py, /usr/bin/python3 /path/to/refragmented-linux.py *" | sudo tee /etc/sudoers.d/refragmented
+echo "$USER ALL=(USER:input) NOPASSWD: /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py, /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py *" | sudo tee /etc/sudoers.d/refragmented
 sudo chmod 0440 /etc/sudoers.d/refragmented
 sudo visudo -c
 ```
-(Make sure visudo -c reports parsed OK.)
+(Make sure visudo -c reports refragmented parsed OK.)
 
 Launch with:
 ```bash
-sudo -u "\$USER" -g input /usr/bin/python3 /path/to/refragmented-linux.py
+sudo -u "$USER" -g input /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py
 ```
+NOTE: toggling evdev (with f8) disables all custom controls(but still allows normal controls in game) Game controllers are unaffected and function in either mode. you may need to adjust your sensitivity.
 
 ```bash
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
