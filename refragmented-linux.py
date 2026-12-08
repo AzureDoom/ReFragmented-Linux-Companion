@@ -114,61 +114,43 @@ def run_x11():
         from Xlib import X, XK, display
         from Xlib.ext import xtest
     except ImportError:
-        p.error('Python Xlib is missing. On Ubuntu/Debian/Pop!_OS: sudo apt install python3-xlib.')
+        p.error('Python Xlib is missing. On Ubuntu/Debian/Pop!_OS: sudo apt install python3-xlib. Alternatively install python-xlib in a virtual environment.')
     try:
         d = display.Display()
     except Exception as exc:
-        p.error(f'Cannot connect to X11: {exc}. Try --backend evdev if running on Wayland.')
+        p.error(f'Cannot connect to X11: {exc}. Run from your graphical desktop (X11 recommended; Try --backend evdev if running on Wayland.)')
     if not d.has_extension('XTEST'):
         d.close()
         p.error('The X11 server does not support XTEST.')
     if session_type == 'wayland':
         print('Warning: Wayland detected with X11 backend. Mouse capture may require --backend evdev or an X11 session.', flush=True)
-
     root = d.screen().root
     keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ['i', 'j', 'k', 'l', 'F8', 'Tab', 'space', 'm', 'z', 'x', 'f']}
-    held = set()
-    enabled = False
-    buttons = 0
-    rem = [0., 0.]
-    retry_until = 0.
-    next_retry = 0.
-    f8_armed = True
-    f8_released_at = None
-
+    held = set(); enabled = False; buttons=0; rem = [0., 0.]
+    retry_until = 0.; next_retry = 0.
+  
+    f8_armed = True; f8_released_at=None
     def key(k, on):
-        if on == (k in held):
-            return
-        xtest.fake_input(d, X.KeyPress if on else X.KeyRelease, keys[k])
-        d.sync()
-        if on:
-            held.add(k)
-        else:
-            held.discard(k)
-
+        if on == (k in held): return
+        xtest.fake_input(d, X.KeyPress if on else X.KeyRelease, keys[k]); d.sync()
+        if on: held.add(k)
+        else: held.discard(k)
     def release():
-        for k in list(held):
-            key(k, False)
-
+        for k in list(held): key(k, False)
     def focused():
         try:
             w = d.get_input_focus().focus
             while hasattr(w, 'get_wm_name') and w.id != root.id:
                 name = w.get_wm_name() or ''
-                if isinstance(name, bytes):
-                    name = name.decode(errors='replace')
-                if a.title.lower() in name.lower() and 'launcher' not in name.lower():
-                    return w
+                if isinstance(name, bytes): name=name.decode(errors='replace')
+                if a.title.lower() in name.lower() and 'launcher' not in name.lower(): return w
                 w = w.query_tree().parent
-        except Exception:
-            pass
+        except Exception: pass
         return None
-
     def down(k, bitmap):
-        n = keys[k]
-        return bool(bitmap[n // 8] & (1 << (n % 8)))
-
+        n = keys[k]; return bool(bitmap[n // 8] & (1 << (n % 8)))
     launcher = start_launcher()
+    if not a.no_launch:
     print('X11 backend active. Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
     try:
         while True:
@@ -187,51 +169,37 @@ def run_x11():
                 f8_armed = False
             else:
                 pressed = False
-                if f8_released_at is None:
-                    f8_released_at = now
-                if now - f8_released_at >= 0.25:
-                    f8_armed = True
+                if f8_released_at is None: f8_released_at = now
+                if now - f8_released_at >= 0.25: f8_armed = True
             if not w:
-                retry_until = 0.
+                retry_until=0.
                 release()
-                if enabled:
-                    enabled = False
-                    d.ungrab_pointer(X.CurrentTime)
-                    d.sync()
+                if enabled: enabled = False;  d.ungrab_pointer(X.CurrentTime); d.sync()
                 buttons = 0
             elif pressed:
                 if enabled or retry_until:
-                    retry_until = 0.
+                    retry_until=0.
                     release()
-                    buttons = 0
-                    d.ungrab_pointer(X.CurrentTime)
-                    d.sync()
-                    enabled = False
+                    buttons=0
+                    d.ungrab_pointer(X.CurrentTime); d.sync(); enabled = False
                     print('Mouse look: False', flush=True)
                 else:
-                    retry_until = now + 3.0
-                    next_retry = now
+                    retry_until=now+3.0
+                    next_retry=now
             if w and retry_until and now >= next_retry and f8_armed and not toggle:
-                result = w.grab_pointer(False, X.PointerMotionMask | X.ButtonPressMask | X.ButtonReleaseMask,
-                                        X.GrabModeAsync, X.GrabModeAsync, w, X.NONE, X.CurrentTime)
+                result = w.grab_pointer(False, X.PointerMotionMask | X.ButtonPressMask | X.ButtonReleaseMask, X.GrabModeAsync, X.GrabModeAsync, w, X.NONE, X.CurrentTime)
                 if result == X.GrabSuccess:
-                    retry_until = 0.
-                    enabled = True
-                    g = w.get_geometry()
-                    cx = g.width // 2
-                    cy = g.height // 2
-                    w.warp_pointer(cx, cy)
-                    d.sync()
-                    rem = [0., 0.]
+                    retry_until=0.
+                    enabled = True; g = w.get_geometry(); cx=g.width//2; cy=g.height//2; w.warp_pointer(cx,cy); d.sync(); rem = [0., 0.]
                     print('Mouse look: True', flush=True)
                 elif result in (X.AlreadyGrabbed, X.GrabFrozen) and now < retry_until:
                     next_retry = now + 0.1
                 else:
-                    retry_until = 0.
-                    print('Pointer grab failed:', result, flush=True)
-                    print('Mouse look: False', flush=True)
+                    retry_until=0.
+                    print('Pointer grab failed:',result,flush=True)
+                    print('Mouse look: False',flush=True)
             if retry_until and now >= retry_until:
-                retry_until = 0.
+                retry_until=0.
                 print('Mouse look: False (capture timed out)', flush=True)
 
             if w:
@@ -246,33 +214,20 @@ def run_x11():
                         binding = {1: 'x', 2: 'f', 3: 'z'}.get(event.detail)
                         if binding:
                             pressed = event.type == X.ButtonPress
-                            if pressed:
-                                buttons |= 1 << (event.detail - 1)
-                            else:
-                                buttons &= ~(1 << (event.detail - 1))
+                            if pressed: buttons |= 1 << (event.detail - 1)
+                            else: buttons &= ~(1 << (event.detail - 1))
                             key(binding, pressed or (binding == 'z' and down('space', bitmap)))
-                q = w.query_pointer()
-                dx = q.win_x - cx
-                dy = q.win_y - cy
-                if dx or dy:
-                    w.warp_pointer(cx, cy)
-                    d.sync()
-                rem[0] = max(-0.12, min(0.12, rem[0] + dx * a.sensitivity * .003))
-                rem[1] = max(-0.12, min(0.12, rem[1] + dy * a.sensitivity * .003 * (-1 if a.invert_y else 1)))
+                q=w.query_pointer(); dx=q.win_x-cx; dy=q.win_y-cy
+                if dx or dy: w.warp_pointer(cx,cy); d.sync()
+                rem[0]=max(-0.12,min(0.12,rem[0]+dx*a.sensitivity*.003))
+                rem[1]=max(-0.12,min(0.12,rem[1]+dy*a.sensitivity*.003*(-1 if a.invert_y else 1)))
                 for index, neg, pos in [(0, 'j', 'l'), (1, 'i', 'k')]:
-                    v = rem[index]
-                    key(neg, v < -.001)
-                    key(pos, v > .001)
-                    rem[index] = max(0, v - .01) if v > 0 else min(0, v + .01)
+                    v=rem[index]; key(neg,v<-.001); key(pos,v>.001)
+                    rem[index]=max(0,v-.01) if v>0 else min(0,v+.01)
             time.sleep(.01)
-    except KeyboardInterrupt:
-        pass
+    except KeyboardInterrupt: pass
     finally:
-        release()
-        d.ungrab_pointer(X.CurrentTime)
-        d.sync()
-        d.close()
-
+        release(); d.ungrab_pointer(X.CurrentTime); d.sync(); d.close()
 
 def run_evdev():
     try:
