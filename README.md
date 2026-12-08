@@ -160,9 +160,6 @@ Grant input Group Access Only to refragmented-linux.py
 
 Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
 ```bash
-echo 'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
-
 echo "USER ALL=(USER:input) NOPASSWD: /usr/bin/python3 /path/to/refragmented-linux.py, /usr/bin/python3 /path/to/refragmented-linux.py *" | sudo tee /etc/sudoers.d/refragmented
 sudo chmod 0440 /etc/sudoers.d/refragmented
 sudo visudo -c
