@@ -10,7 +10,7 @@ p.add_argument('--title',default='re-fragment')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
 p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
 p.add_argument('--backend', choices=('auto', 'x11', 'evdev'), default='auto',
-               help='Input backend to use (default: auto-detect from XDG_SESSION_TYPE)')
+               help='Input backend to use (default: auto-detect graphical session)')
 p.add_argument('--no-launch', action='store_true', help='Only run the mouse helper')
 p.add_argument('--check-only', action='store_true', help='Check installation without launching or opening display/input')
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after the Wine prefix exits')
@@ -77,22 +77,36 @@ if not a.no_launch or a.check_only:
     if a.check_only:
         sys.exit(0)
 
-is_w = os.environ.get("XDG_SESSION_TYPE","").lower()=="wayland" or bool(os.environ.get("WAYLAND_DISPLAY")) or any(Path(f"/run/user/{os.getuid()}").glob("wayland-*"))
-session_type = "wayland" if is_w else "x11"
-backend = ("evdev" if is_w else "x11") if a.backend=="auto" else a.backend
+def detect_session():
+    session = os.environ.get('XDG_SESSION_TYPE', '').lower()
+    if session in ('x11', 'wayland'):
+        return session
+    if os.environ.get('WAYLAND_DISPLAY'):
+        return 'wayland'
+    if os.environ.get('DISPLAY'):
+        return 'x11'
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    return 'wayland' if any(path.is_socket() for path in runtime.glob('wayland-*')) else 'x11'
+
+
+session_type = detect_session()
+backend = ('evdev' if session_type == 'wayland' else 'x11') if a.backend == 'auto' else a.backend
 
 wine_exited = threading.Event()
-def watch_wine(wine_env):
-    time.sleep(3.0)
+def watch_wine(wine_env, launcher):
     wineserver = shutil.which('wineserver')
     if not wineserver:
+        print('Warning: wineserver not found; automatic exit disabled.', file=sys.stderr, flush=True)
         return
     try:
+        launcher.wait()
         res = subprocess.run([wineserver, '-w'], env=wine_env)
         if res.returncode == 0:
             wine_exited.set()
-    except OSError:
-        pass
+        else:
+            print(f'Warning: wineserver -w returned {res.returncode}; automatic exit disabled.', file=sys.stderr, flush=True)
+    except OSError as exc:
+        print(f'Warning: unable to wait for Wine: {exc}; automatic exit disabled.', file=sys.stderr, flush=True)
 
 def start_launcher():
     if a.no_launch:
@@ -107,7 +121,7 @@ def start_launcher():
         p.error(f'Unable to start Wine: {exc}')
     print(f'Launcher started (PID {proc.pid}).', flush=True)
     if not a.no_auto_exit:
-        threading.Thread(target=watch_wine, args=(env,), daemon=True).start()
+        threading.Thread(target=watch_wine, args=(env, proc), daemon=True).start()
     return proc
 
 
@@ -230,6 +244,7 @@ def run_evdev():
     try:
         import evdev
         from evdev import ecodes as e
+        from evdev.uinput import UInputError
     except ImportError:
         p.error('python3-evdev is missing. On Ubuntu/Debian/Pop!_OS: sudo apt install python3-evdev')
 
@@ -238,59 +253,18 @@ def run_evdev():
             {e.EV_KEY: [e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_M, e.KEY_Z, e.KEY_X, e.KEY_F]},
             name='ReFragmented-Virtual-Keyboard'
         )
-    except PermissionError:
-        p.error('Permission denied opening /dev/uinput. Configure udev/input group access for Wayland evdev mode.')
+    except (OSError, UInputError) as exc:
+        p.error(f'Cannot open /dev/uinput: {exc}. Check the Wayland permission setup in the README.')
 
     devices = {}
     mouse_fds = set()
+    keyboard_fds = set()
+    grabbed_fds = set()
+    keyboard_down = {}
+    mouse_down = {}
     held = set()
     enabled = False
-    buttons = 0
-    space_down = False
     rem = [0.0, 0.0]
-
-    def scan_devices():
-        known_paths = {dev.path for dev in devices.values()}
-        for path in evdev.list_devices():
-            if path in known_paths:
-                continue
-            try:
-                dev = evdev.InputDevice(path)
-                if 'ReFragmented-Virtual-Keyboard' in dev.name:
-                    dev.close()
-                    continue
-                caps = dev.capabilities()
-                is_mouse = e.EV_REL in caps and e.REL_X in caps[e.EV_REL] and e.REL_Y in caps[e.EV_REL]
-                is_kbd = e.EV_KEY in caps and e.KEY_F8 in caps[e.EV_KEY]
-                if is_mouse or is_kbd:
-                    devices[dev.fd] = dev
-                    if is_mouse:
-                        mouse_fds.add(dev.fd)
-                        if enabled:
-                            try:
-                                dev.grab()
-                            except OSError:
-                                pass
-                else:
-                    dev.close()
-            except Exception:
-                pass
-
-    def remove_device(fd):
-        dev = devices.pop(fd, None)
-        mouse_fds.discard(fd)
-        if dev is not None:
-            try:
-                dev.close()
-            except Exception:
-                pass
-
-    scan_devices()
-    if not mouse_fds or not devices:
-        for fd in list(devices.keys()):
-            remove_device(fd)
-        ui.close()
-        p.error('Could not open mouse/keyboard via /dev/input. Ensure your user has read/write access to /dev/input/event*.')
 
     def key(code, on):
         if on == (code in held):
@@ -302,54 +276,140 @@ def run_evdev():
         else:
             held.discard(code)
 
-    def reset_input_state():
-        nonlocal buttons, space_down, rem
-        for code in list(held):
-            key(code, False)
-        buttons = 0
-        space_down = False
-        rem = [0.0, 0.0]
+    def sync_buttons():
+        if not enabled:
+            return
+        key(e.KEY_M, any(e.KEY_TAB in keys for keys in keyboard_down.values()))
+        key(e.KEY_X, any(e.BTN_LEFT in keys for keys in mouse_down.values()))
+        key(e.KEY_F, any(e.BTN_MIDDLE in keys for keys in mouse_down.values()))
+        key(e.KEY_Z, any(e.KEY_SPACE in keys for keys in keyboard_down.values())
+            or any(e.BTN_RIGHT in keys for keys in mouse_down.values()))
+
+    def remove_device(fd):
+        dev = devices.pop(fd, None)
+        mouse_fds.discard(fd)
+        keyboard_fds.discard(fd)
+        grabbed_fds.discard(fd)
+        keyboard_down.pop(fd, None)
+        mouse_down.pop(fd, None)
+        if dev is not None:
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+    def grab_mouse(fd):
+        dev = devices.get(fd)
+        if dev is None:
+            return
+        try:
+            dev.grab()
+        except OSError as exc:
+            print(f'Warning: cannot capture {dev.path}: {exc}', file=sys.stderr, flush=True)
+            return
+        grabbed_fds.add(fd)
+        mouse_down[fd] = set()
 
     def set_capture(state):
-        nonlocal enabled
+        nonlocal enabled, rem
         if state == enabled:
             return
-        reset_input_state()
+        rem = [0.0, 0.0]
         if state:
-            grabbed_any = False
+            if not keyboard_fds:
+                print('Mouse look: False (no usable F8 keyboard)', flush=True)
+                return
             for fd in list(mouse_fds):
-                dev = devices.get(fd)
-                if dev:
-                    try:
-                        dev.grab()
-                        grabbed_any = True
-                    except OSError:
-                        remove_device(fd)
-            if grabbed_any:
-                enabled = True
+                grab_mouse(fd)
+            enabled = bool(grabbed_fds)
+            if enabled:
+                sync_buttons()
                 print('Mouse look: True', flush=True)
+            else:
+                print('Mouse look: False (no mouse could be captured)', flush=True)
         else:
-            for fd in list(mouse_fds):
-                dev = devices.get(fd)
-                if dev:
-                    try:
-                        dev.ungrab()
-                    except OSError:
-                        remove_device(fd)
             enabled = False
+            try:
+                for code in list(held):
+                    key(code, False)
+            finally:
+                for fd in list(grabbed_fds):
+                    dev = devices.get(fd)
+                    if dev is not None:
+                        try:
+                            dev.ungrab()
+                        except OSError:
+                            remove_device(fd)
+                    grabbed_fds.discard(fd)
+                mouse_down.clear()
             print('Mouse look: False', flush=True)
 
-    launcher = start_launcher()
-    print('evdev backend active. Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
+    def check_capture():
+        if not enabled:
+            return
+        if not keyboard_fds or not grabbed_fds:
+            print('Input device lost; releasing mouse capture. Press F8 after reconnecting.', flush=True)
+            set_capture(False)
+        else:
+            sync_buttons()
 
-    last_tick = time.monotonic()
-    next_rescan = last_tick + 2.0
+    def scan_devices():
+        paths = set(evdev.list_devices())
+        for fd, dev in list(devices.items()):
+            if dev.path not in paths:
+                remove_device(fd)
+        check_capture()
+        known_paths = {dev.path for dev in devices.values()}
+        for path in sorted(paths - known_paths):
+            dev = None
+            try:
+                dev = evdev.InputDevice(path)
+                if 'ReFragmented-Virtual-Keyboard' in dev.name:
+                    dev.close()
+                    continue
+                caps = dev.capabilities()
+                rel = caps.get(e.EV_REL, ())
+                keys = caps.get(e.EV_KEY, ())
+                is_mouse = e.REL_X in rel and e.REL_Y in rel
+                is_kbd = not is_mouse and e.KEY_F8 in keys
+                if not is_mouse and not is_kbd:
+                    dev.close()
+                    continue
+                if is_kbd:
+                    keyboard_down[dev.fd] = set(dev.active_keys()) & {e.KEY_TAB, e.KEY_SPACE}
+                    keyboard_fds.add(dev.fd)
+                devices[dev.fd] = dev
+                if is_mouse:
+                    mouse_fds.add(dev.fd)
+                    if enabled:
+                        grab_mouse(dev.fd)
+            except OSError:
+                if dev is not None:
+                    remove_device(dev.fd)
+                    try:
+                        dev.close()
+                    except OSError:
+                        pass
+        check_capture()
 
     try:
+        scan_devices()
+        if not mouse_fds or not keyboard_fds:
+            p.error('Could not open a relative mouse and a separate F8-capable keyboard via /dev/input. Check device permissions.')
+
+        launcher = start_launcher()
+        print('evdev backend active. Capture is global: disable with F8 before switching applications.', flush=True)
+        print('Focus the game and press F8 to toggle mouse look and custom controls. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
+
+        last_tick = time.monotonic()
+        next_rescan = last_tick + 2.0
+
         while True:
             if wine_exited.is_set():
                 print('Wine prefix closed. Exiting helper.', flush=True)
                 break
+            if launcher is not None:
+                launcher.poll()
 
             now = time.monotonic()
             if now >= next_rescan:
@@ -364,34 +424,49 @@ def run_evdev():
                 if dev is None:
                     continue
                 try:
-                    for ev in dev.read():
-                        if ev.type == e.EV_KEY:
-                            if ev.code == e.KEY_F8 and ev.value == 1:
-                                set_capture(not enabled)
-                            elif ev.code == e.KEY_SPACE:
-                                space_down = ev.value > 0
-                                if enabled:
-                                    key(e.KEY_Z, space_down or bool(buttons & 4))
-                            elif enabled:
-                                if ev.code == e.KEY_TAB:
-                                    key(e.KEY_M, ev.value > 0)
-                                elif ev.code in (e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE):
-                                    pressed = ev.value > 0
-                                    bit = {e.BTN_LEFT: 1, e.BTN_MIDDLE: 2, e.BTN_RIGHT: 4}[ev.code]
-                                    if pressed:
-                                        buttons |= bit
-                                    else:
-                                        buttons &= ~bit
-                                    binding = {e.BTN_LEFT: e.KEY_X, e.BTN_MIDDLE: e.KEY_F, e.BTN_RIGHT: e.KEY_Z}[ev.code]
-                                    key(binding, pressed or (binding == e.KEY_Z and space_down))
-                        elif enabled and ev.type == e.EV_REL:
-                            if ev.code == e.REL_X:
-                                dx += ev.value
-                            elif ev.code == e.REL_Y:
-                                dy += ev.value
+                    events = list(dev.read())
+                except BlockingIOError:
+                    continue
                 except OSError:
                     remove_device(fd)
-                    reset_input_state()
+                    check_capture()
+                    if not enabled:
+                        dx = dy = 0
+                    continue
+
+                for ev in events:
+                    if ev.type == e.EV_SYN and ev.code == e.SYN_DROPPED:
+                        set_capture(False)
+                        dx = dy = 0
+                        if fd in keyboard_fds:
+                            try:
+                                keyboard_down[fd] = set(dev.active_keys()) & {e.KEY_TAB, e.KEY_SPACE}
+                            except OSError:
+                                remove_device(fd)
+                        print('Input events lost; press F8 to resume capture.', flush=True)
+                        break
+                    if ev.type == e.EV_KEY:
+                        if fd in keyboard_fds:
+                            if ev.code == e.KEY_F8 and ev.value == 1:
+                                set_capture(not enabled)
+                                dx = dy = 0
+                            elif ev.code in (e.KEY_TAB, e.KEY_SPACE):
+                                if ev.value:
+                                    keyboard_down[fd].add(ev.code)
+                                else:
+                                    keyboard_down[fd].discard(ev.code)
+                                sync_buttons()
+                        elif enabled and fd in grabbed_fds and ev.code in (e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE):
+                            if ev.value:
+                                mouse_down[fd].add(ev.code)
+                            else:
+                                mouse_down[fd].discard(ev.code)
+                            sync_buttons()
+                    elif enabled and fd in grabbed_fds and ev.type == e.EV_REL:
+                        if ev.code == e.REL_X:
+                            dx += ev.value
+                        elif ev.code == e.REL_Y:
+                            dy += ev.value
 
             now = time.monotonic()
             dt = min(0.05, now - last_tick)
@@ -400,19 +475,20 @@ def run_evdev():
             if enabled:
                 rem[0] = max(-0.12, min(0.12, rem[0] + dx * a.sensitivity * 0.003))
                 rem[1] = max(-0.12, min(0.12, rem[1] + dy * a.sensitivity * 0.003 * (-1 if a.invert_y else 1)))
-                decay = 1.0 * dt
                 for idx, neg, pos in [(0, e.KEY_J, e.KEY_L), (1, e.KEY_I, e.KEY_K)]:
                     v = rem[idx]
                     key(neg, v < -0.001)
                     key(pos, v > 0.001)
-                    rem[idx] = max(0.0, v - decay) if v > 0 else min(0.0, v + decay)
+                    rem[idx] = max(0.0, v - dt) if v > 0 else min(0.0, v + dt)
     except KeyboardInterrupt:
         pass
     finally:
-        set_capture(False)
-        for fd in list(devices.keys()):
-            remove_device(fd)
-        ui.close()
+        try:
+            set_capture(False)
+        finally:
+            for fd in list(devices):
+                remove_device(fd)
+            ui.close()
 
 
 if backend == 'evdev':

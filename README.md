@@ -8,27 +8,66 @@ No game executable modifications are required. The toolkit does not distribute t
 
 - Mouse-controlled camera using the game's existing camera key bindings.
 - Left, right, and middle mouse button mappings, plus Tab and Space aliases.
-- F8 mouse capture toggle with automatic capture retries and debouncing.
-- Automatic mouse release when the game loses focus.
+- F8 mouse capture toggle with automatic capture retries and debouncing on X11.
+- Automatic mouse release when the game loses focus on X11.
+- Native Wayland support through evdev/uinput, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Automatic helper shutdown when the Wine prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
 - Installation validation, symbolic link detection, and guided setup commands.
-- Dependency checks for Wine, Python Xlib, Pythpn evdev and X11 XTEST support.
+- Backend-specific dependency checks for Wine, Python Xlib/XTEST or Python evdev.
 
 ## Requirements
 
-- Linux with an X11 desktop session (recommended) or Wayland.
-- Python 3 and Python Xlib or Python EvDev.
+- Linux with an X11 or Wayland desktop session.
+- Python 3 and the dependency for your selected backend.
 - Wine installed and available on your PATH.
 - Your own extracted, functional .hack//Re-Fragment installation.
 
-On Ubuntu or Debian install the Python dependency with:
+### X11 setup
+
+On Ubuntu or Debian:
 
 ```bash
-sudo apt install -y python3 python3-xlib python3-evdev
+sudo apt install python3 python3-xlib
 ```
 
-On other distributions, install Python Xlib using your package manager, or use a Python virtual environment and install `python-xlib` with pip. Wayland is supported with evdev; XWayland may work but mouse capture is not guaranteed.
+The X11 backend requires XTEST but no raw input device permissions. On other distributions, install Python Xlib using your package manager or install `python-xlib` in a virtual environment.
+
+### Wayland setup
+
+On Ubuntu or Debian:
+
+```bash
+sudo apt install python3 python3-evdev
+```
+
+On other distributions, install Python evdev using your package manager or install `evdev` in a virtual environment. This backend requires access to the physical mouse and keyboard event devices, plus write access to `/dev/uinput`.
+
+Check your distribution's input device permissions first:
+
+```bash
+ls -l /dev/input/event* /dev/uinput
+id
+```
+
+If your distribution uses the `input` group for its event devices and you accept the security implications below, configure group membership and uinput access:
+
+```bash
+sudo usermod -aG input "$USER"
+sudo modprobe uinput
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-refragmented-uinput.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
+```
+
+Log out completely and log back in for the new group membership to take effect. Check the device permissions again. If your distribution does not use the `input` group or does not load uinput automatically, follow its device permission and module-loading documentation. Do not make the devices world-writable.
+
+**Security:** Membership in the input group can expose raw keyboard and mouse input across your desktop to every process running as your user. Access to uinput also permits synthetic input. This is not isolated to the helper or the game. Only grant these permissions if you accept that risk. Do not run the helper or Wine as root, and do not add a passwordless sudoers rule for the script. X11 users do not need these permissions.
+
+If you previously created the `/etc/sudoers.d/refragmented` rule from an earlier version of these instructions, remove that specific rule with `sudo rm /etc/sudoers.d/refragmented` and validate the remaining configuration with `sudo visudo -c`. If you no longer use evdev and added the input group or udev rule solely for this helper, remove those grants as well.
+
+Wayland capture operates globally, not just in the game. Press F8 to release the mouse and disable custom controls before switching applications. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
 ## Quick start
 
@@ -74,7 +113,13 @@ wine 'C:\Games\Re-Fragmented\Re-Fragment Launcher.exe'
 
 Adjust the source path as needed. Use a real, non-symlinked destination directory. The `-L` option follows symbolic links while copying; the original installation remains intact. Copying into an existing directory can overwrite files, so back up any existing installation or configuration first.
 
-Complete any required Wine runtime and game launcher setup, then close the launcher and rerun the helper. The toolkit does not install Wine, download the game, install .NET runtimes, or automatically copy files.
+Complete any required Wine runtime and game launcher setup, then close the launcher and rerun the helper. If a fresh Wine prefix needs .NET Framework 4.8 for the launcher, you can try the following with Winetricks installed:
+
+```bash
+WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
+```
+
+Adjust the prefix if you use a custom one. This is a launcher runtime workaround, not a requirement for the input helper. The toolkit does not install Wine, download the game, install .NET runtimes, or automatically copy files.
 
 ## Controls
 
@@ -89,9 +134,9 @@ Complete any required Wine runtime and game launcher setup, then close the launc
 | Space | Cross (Z) |
 | F8 | Toggle mouse capture |
 
-Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. The original keyboard bindings remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
+On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled; F8 releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
 
-Press Ctrl+C in the helper's terminal to stop it and release captured input. This does not intentionally close the game. The helper stays running after the launcher exits so it can continue handling controls.
+Press Ctrl+C in the helper's terminal to stop it and release captured input. This does not intentionally close the game. By default, the helper waits for the launcher process and then for the selected Wine prefix to exit, including any other Wine programs running in that prefix. Use `--no-auto-exit` to keep the helper running. With `--no-launch`, automatic exit monitoring is disabled.
 
 ## Command-line options
 
@@ -102,12 +147,12 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--wine-prefix PATH` | Select a Wine prefix | `~/.wine-refragmented` |
 | `--install-dir PATH` | Override installation directory (inside prefix `drive_c`) | `drive_c/Games/Re-Fragmented` within the prefix |
 | `--no-launch` | Run only the input helper; skips installation validation unless combined with `--check-only` | Off |
-| `--check-only` | Validate installation and Wine availability without opening X11 or launching | Off |
-| `--title TEXT` | Case-insensitive game window title substring | `re-fragment` |
+| `--check-only` | Validate installation and Wine availability without opening an input backend or launching | Off |
+| `--title TEXT` | Case-insensitive game window title substring (X11 only) | `re-fragment` |
 | `--help` | Display available arguments | — |
-| `--no-auto-exit` | Keep running after the Wine prefix exits | — |
-| `--backend evdev` | force evdev backend if not detected | auto |
-| `--backend x11` | force x11 backend if not detected | auto |
+| `--no-auto-exit` | Keep running after the Wine prefix exits | Off |
+| `--backend {auto,x11,evdev}` | Automatically detect the session or force a specific input backend | `auto` |
+
 Examples:
 
 ```bash
@@ -115,6 +160,8 @@ python3 refragmented-linux.py --sensitivity 1.5
 python3 refragmented-linux.py --invert-y
 python3 refragmented-linux.py --check-only
 python3 refragmented-linux.py --no-launch
+python3 refragmented-linux.py --backend evdev
+python3 refragmented-linux.py --backend x11 --no-auto-exit
 python3 refragmented-linux.py --wine-prefix "$HOME/.wine-custom"
 ```
 
@@ -134,11 +181,19 @@ This COM message may be secondary to another launcher error. Check the launcher 
 
 ### Mouse capture fails or F8 does nothing
 
-Make sure the actual game window is focused, not the launcher. Press and release F8. The helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. If capture still fails, try an X11 desktop session and check whether another application holds the pointer. If the game title differs, use `--title` with the appropriate substring.
+Make sure the actual game window is focused, not the launcher. Press and release F8.
+
+On X11, the helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. Check whether another application holds the pointer. If the game title differs, use `--title` with the appropriate substring.
+
+On evdev, check the terminal for capture errors and verify mouse, keyboard and uinput permissions. The helper requires a separate F8-capable keyboard event device and a relative mouse. If the last keyboard or captured mouse disconnects, capture is released; reconnect the devices and press F8 again. A newly connected mouse whose grab fails will not generate custom input. Toggle capture off and on to retry a failed grab.
 
 ### Cannot connect to X11 / XTEST unavailable
 
-Run the helper from your graphical desktop session. It requires access to an X11 display with the XTEST extension; native Wayland is unsupported.
+Run the helper from your graphical desktop session. The X11 backend requires an X11 display with XTEST. On a native Wayland session, configure the evdev backend and use `--backend evdev` if automatic detection is incorrect.
+
+### Permission denied opening input devices / uinput
+
+Follow the Wayland setup above. Make sure the permission changes have taken effect in your current login session. Do not launch the helper with sudo to work around permission errors.
 
 ### The launcher opens but the game does not start
 
@@ -151,37 +206,3 @@ Bug reports and improvements are welcome. When reporting a problem, include your
 ## Disclaimer
 
 This is an unofficial community utility and is not affiliated with the developers or rights holders of .hack or Re-Fragment. Game files and required runtimes are not included. Compatibility may vary with Wine versions and desktop environments.
-
-## Extra Steps by XeroOmega
-Script now auto exits when game closes
-
-For Evdev
-Grant input Group Access Only to refragmented-linux.py
-
-Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
-```bash
-echo "$USER ALL=($USER:input) NOPASSWD: /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py, /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py *" | sudo tee /etc/sudoers.d/refragmented
-```
-```bash
-sudo chmod 0440 /etc/sudoers.d/refragmented
-```
-```bash
-sudo visudo -c
-```
-(Make sure visudo -c reports refragmented parsed OK.)
-
-Launch with:
-```bash
-sudo -u "$USER" -g input /usr/bin/python3 /home/$USER/.wine-refragmented/refragmented-linux.py
-```
-NOTE: toggling evdev (with f8) disables all custom controls(but still allows normal controls in game) Game controllers are unaffected and function in either mode. you may need to adjust your sensitivity.
-
-```bash
-WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
-```
-from here your good to go
-
-> **Security notes for `sudoers`:**
-> * **Does not run as `root`:** `sudo -u "$USER" -g input` keeps your normal user UID and only attaches the `input` group to this single process, isolating raw input access from browsers and other desktop apps.
-> * **Protect script ownership:** Because `NOPASSWD` allows executing `/path/to/refragmented-linux.py` with `input` privileges without a password prompt, ensure the script and its parent directory are owned by your user and **not** world-writable (`chmod 755`), otherwise any process able to modify the script could gain `input` group access.
-> * **Wildcard arguments (`*`):** Including the `*` entry allows passing CLI flags (such as `--sensitivity` or `--invert-y`). Remove the `*` rule if you want `sudo` to enforce zero arguments.
