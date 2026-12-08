@@ -77,8 +77,9 @@ if not a.no_launch or a.check_only:
     if a.check_only:
         sys.exit(0)
 
-session_type = os.environ.get('XDG_SESSION_TYPE', '').lower()
-backend = ('evdev' if session_type == 'wayland' else 'x11') if a.backend == 'auto' else a.backend
+is_w = os.environ.get("XDG_SESSION_TYPE","").lower()=="wayland" or bool(os.environ.get("WAYLAND_DISPLAY")) or any(Path(f"/run/user/{os.getuid()}").glob("wayland-*"))
+session_type = "wayland" if is_w else "x11"
+backend = ("evdev" if is_w else "x11") if a.backend=="auto" else a.backend
 
 wine_exited = threading.Event()
 def watch_wine(wine_env):
