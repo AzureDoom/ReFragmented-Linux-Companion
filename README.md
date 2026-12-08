@@ -160,15 +160,15 @@ For Evdev
 Grant input Group Access Only to refragmented-linux.py
 
 Create a dedicated sudoers drop-in file that allows YOURUSERNAME to run only this exact Python script with primary group input (while remaining user YOURUSERNAME, so Wine still uses your home prefix and never runs as root) Also adds wildcard so launch flags still work. Edit if you use an alternative install location
-
+```bash
 echo 'YOURUSERNAME ALL=(YOURUSERNAME:input) NOPASSWD: /usr/bin/python3 /home/YOURUSERNAME/.wine-refragmented/refragmented-linux.py, /usr/bin/python3 /home/YOURUSERNAME/.wine-refragmented/refragmented-linux.py *' | sudo tee /etc/sudoers.d/refragmented
 sudo chmod 0440 /etc/sudoers.d/refragmented
 sudo visudo -c
-
+```
 (Make sure visudo -c reports parsed OK.)
-
+```bash
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
-
+```
 from here your good to go
 
 Security note: Adding your user to the input group grants read/write access to all raw input devices (/dev/input/*) across your desktop session, not just while the game is running. Only configure this if you intend to use the evdev backend on Wayland.
