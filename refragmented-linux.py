@@ -241,254 +241,66 @@ def run_x11():
         release(); d.ungrab_pointer(X.CurrentTime); d.sync(); d.close()
 
 def run_evdev():
+    if os.geteuid() == 0:
+        p.error('Run the companion as your normal desktop user, not root.')
+    worker_path = Path('/usr/local/libexec/refragmented/input-worker.py')
+    if not worker_path.is_file():
+        p.error('Wayland input worker not installed. Run the installer described in the README.')
+    sudo = shutil.which('sudo')
+    if not sudo:
+        p.error('sudo is required to authorize the Wayland input worker.')
+    command = [sudo, '-k', '-u', 'refragmented-input', '-H', '--',
+               '/usr/bin/python3', '-I', '-u', str(worker_path),
+               '--sensitivity', str(a.sensitivity)]
+    if a.invert_y:
+        command.append('--invert-y')
+    print('Authorizing the isolated Wayland input worker. Wine will run as your normal user.', flush=True)
     try:
-        import evdev
-        from evdev import ecodes as e
-        from evdev.uinput import UInputError
-    except ImportError:
-        p.error('python3-evdev is missing. On Ubuntu/Debian/Pop!_OS: sudo apt install python3-evdev')
+        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError as exc:
+        p.error(f'Unable to start the Wayland input worker: {exc}')
 
-    try:
-        ui = evdev.UInput(
-            {e.EV_KEY: [e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_M, e.KEY_Z, e.KEY_X, e.KEY_F]},
-            name='ReFragmented-Virtual-Keyboard'
-        )
-    except (OSError, UInputError) as exc:
-        p.error(f'Cannot open /dev/uinput: {exc}. Check the Wayland permission setup in the README.')
-
-    devices = {}
-    mouse_fds = set()
-    keyboard_fds = set()
-    grabbed_fds = set()
-    keyboard_down = {}
-    mouse_down = {}
-    held = set()
-    enabled = False
-    rem = [0.0, 0.0]
-
-    def key(code, on):
-        if on == (code in held):
-            return
-        ui.write(e.EV_KEY, code, 1 if on else 0)
-        ui.syn()
-        if on:
-            held.add(code)
-        else:
-            held.discard(code)
-
-    def sync_buttons():
-        if not enabled:
-            return
-        key(e.KEY_M, any(e.KEY_TAB in keys for keys in keyboard_down.values()))
-        key(e.KEY_X, any(e.BTN_LEFT in keys for keys in mouse_down.values()))
-        key(e.KEY_F, any(e.BTN_MIDDLE in keys for keys in mouse_down.values()))
-        key(e.KEY_Z, any(e.KEY_SPACE in keys for keys in keyboard_down.values())
-            or any(e.BTN_RIGHT in keys for keys in mouse_down.values()))
-
-    def remove_device(fd):
-        dev = devices.pop(fd, None)
-        mouse_fds.discard(fd)
-        keyboard_fds.discard(fd)
-        grabbed_fds.discard(fd)
-        keyboard_down.pop(fd, None)
-        mouse_down.pop(fd, None)
-        if dev is not None:
-            try:
-                dev.close()
-            except OSError:
-                pass
-
-    def grab_mouse(fd):
-        dev = devices.get(fd)
-        if dev is None:
-            return
+    def heartbeat():
         try:
-            dev.grab()
-        except OSError as exc:
-            print(f'Warning: cannot capture {dev.path}: {exc}', file=sys.stderr, flush=True)
-            return
-        grabbed_fds.add(fd)
-        mouse_down[fd] = set()
-
-    def set_capture(state):
-        nonlocal enabled, rem
-        if state == enabled:
-            return
-        rem = [0.0, 0.0]
-        if state:
-            if not keyboard_fds:
-                print('Mouse look: False (no usable F8 keyboard)', flush=True)
-                return
-            for fd in list(mouse_fds):
-                grab_mouse(fd)
-            enabled = bool(grabbed_fds)
-            if enabled:
-                sync_buttons()
-                print('Mouse look: True', flush=True)
-            else:
-                print('Mouse look: False (no mouse could be captured)', flush=True)
-        else:
-            enabled = False
-            try:
-                for code in list(held):
-                    key(code, False)
-            finally:
-                for fd in list(grabbed_fds):
-                    dev = devices.get(fd)
-                    if dev is not None:
-                        try:
-                            dev.ungrab()
-                        except OSError:
-                            remove_device(fd)
-                    grabbed_fds.discard(fd)
-                mouse_down.clear()
-            print('Mouse look: False', flush=True)
-
-    def check_capture():
-        if not enabled:
-            return
-        if not keyboard_fds or not grabbed_fds:
-            print('Input device lost; releasing mouse capture. Press F8 after reconnecting.', flush=True)
-            set_capture(False)
-        else:
-            sync_buttons()
-
-    def scan_devices():
-        paths = set(evdev.list_devices())
-        for fd, dev in list(devices.items()):
-            if dev.path not in paths:
-                remove_device(fd)
-        check_capture()
-        known_paths = {dev.path for dev in devices.values()}
-        for path in sorted(paths - known_paths):
-            dev = None
-            try:
-                dev = evdev.InputDevice(path)
-                if 'ReFragmented-Virtual-Keyboard' in dev.name:
-                    dev.close()
-                    continue
-                caps = dev.capabilities()
-                rel = caps.get(e.EV_REL, ())
-                keys = caps.get(e.EV_KEY, ())
-                is_mouse = e.REL_X in rel and e.REL_Y in rel
-                is_kbd = not is_mouse and e.KEY_F8 in keys
-                if not is_mouse and not is_kbd:
-                    dev.close()
-                    continue
-                if is_kbd:
-                    keyboard_down[dev.fd] = set(dev.active_keys()) & {e.KEY_TAB, e.KEY_SPACE}
-                    keyboard_fds.add(dev.fd)
-                devices[dev.fd] = dev
-                if is_mouse:
-                    mouse_fds.add(dev.fd)
-                    if enabled:
-                        grab_mouse(dev.fd)
-            except OSError:
-                if dev is not None:
-                    remove_device(dev.fd)
-                    try:
-                        dev.close()
-                    except OSError:
-                        pass
-        check_capture()
+            os.write(worker.stdin.fileno(), b'\n')
+            return True
+        except OSError:
+            return False
 
     try:
-        scan_devices()
-        if not mouse_fds or not keyboard_fds:
-            p.error('Could not open a relative mouse and a separate F8-capable keyboard via /dev/input. Check device permissions.')
-
+        for line in iter(worker.stdout.readline, b''):
+            if line.rstrip(b'\r\n') == b'REFRAGMENTED_INPUT_READY':
+                break
+            print(line.decode(errors='replace').rstrip(), flush=True)
+        else:
+            p.error('Wayland input worker did not initialize. Check the authorization and setup above.')
+        os.set_blocking(worker.stdin.fileno(), False)
+        if not heartbeat():
+            p.error('Wayland input worker exited during startup.')
         launcher = start_launcher()
-        print('evdev backend active. Capture is global: disable with F8 before switching applications.', flush=True)
-        print('Focus the game and press F8 to toggle mouse look and custom controls. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
-
-        last_tick = time.monotonic()
-        next_rescan = last_tick + 2.0
-
         while True:
             if wine_exited.is_set():
                 print('Wine prefix closed. Exiting helper.', flush=True)
                 break
+            if worker.poll() is not None or not heartbeat():
+                p.error('Wayland input worker stopped. The game has not been terminated.')
             if launcher is not None:
                 launcher.poll()
-
-            now = time.monotonic()
-            if now >= next_rescan:
-                scan_devices()
-                next_rescan = now + 2.0
-
-            r, _, _ = select.select(list(devices.keys()), [], [], 0.01)
-            dx = 0
-            dy = 0
-            for fd in r:
-                dev = devices.get(fd)
-                if dev is None:
-                    continue
-                try:
-                    events = list(dev.read())
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    remove_device(fd)
-                    check_capture()
-                    if not enabled:
-                        dx = dy = 0
-                    continue
-
-                for ev in events:
-                    if ev.type == e.EV_SYN and ev.code == e.SYN_DROPPED:
-                        set_capture(False)
-                        dx = dy = 0
-                        if fd in keyboard_fds:
-                            try:
-                                keyboard_down[fd] = set(dev.active_keys()) & {e.KEY_TAB, e.KEY_SPACE}
-                            except OSError:
-                                remove_device(fd)
-                        print('Input events lost; press F8 to resume capture.', flush=True)
-                        break
-                    if ev.type == e.EV_KEY:
-                        if fd in keyboard_fds:
-                            if ev.code == e.KEY_F8 and ev.value == 1:
-                                set_capture(not enabled)
-                                dx = dy = 0
-                            elif ev.code in (e.KEY_TAB, e.KEY_SPACE):
-                                if ev.value:
-                                    keyboard_down[fd].add(ev.code)
-                                else:
-                                    keyboard_down[fd].discard(ev.code)
-                                sync_buttons()
-                        elif enabled and fd in grabbed_fds and ev.code in (e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE):
-                            if ev.value:
-                                mouse_down[fd].add(ev.code)
-                            else:
-                                mouse_down[fd].discard(ev.code)
-                            sync_buttons()
-                    elif enabled and fd in grabbed_fds and ev.type == e.EV_REL:
-                        if ev.code == e.REL_X:
-                            dx += ev.value
-                        elif ev.code == e.REL_Y:
-                            dy += ev.value
-
-            now = time.monotonic()
-            dt = min(0.05, now - last_tick)
-            last_tick = now
-
-            if enabled:
-                rem[0] = max(-0.12, min(0.12, rem[0] + dx * a.sensitivity * 0.003))
-                rem[1] = max(-0.12, min(0.12, rem[1] + dy * a.sensitivity * 0.003 * (-1 if a.invert_y else 1)))
-                for idx, neg, pos in [(0, e.KEY_J, e.KEY_L), (1, e.KEY_I, e.KEY_K)]:
-                    v = rem[idx]
-                    key(neg, v < -0.001)
-                    key(pos, v > 0.001)
-                    rem[idx] = max(0.0, v - dt) if v > 0 else min(0.0, v + dt)
+            wine_exited.wait(0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        worker.stdin.close()
         try:
-            set_capture(False)
+            worker.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            try:
+                worker.terminate()
+                worker.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                print('Warning: worker did not exit promptly; its input lease expires without heartbeats.', file=sys.stderr, flush=True)
         finally:
-            for fd in list(devices):
-                remove_device(fd)
-            ui.close()
+            worker.stdout.close()
 
 
 if backend == 'evdev':

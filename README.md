@@ -1,6 +1,6 @@
 # ReFragmented Linux Toolkit
 
-An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls in a single Python script.
+An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls with a single-script X11 backend and an optional installed Wayland input worker.
 
 No game executable modifications are required. The toolkit does not distribute the game or its assets.
 
@@ -10,7 +10,7 @@ No game executable modifications are required. The toolkit does not distribute t
 - Left, right, and middle mouse button mappings, plus Tab and Space aliases.
 - F8 mouse capture toggle with automatic capture retries and debouncing on X11.
 - Automatic mouse release when the game loses focus on X11.
-- Native Wayland support through evdev/uinput, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Native Wayland support through a separately authorized evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
 - Automatic helper shutdown when the Wine prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
@@ -36,42 +36,72 @@ The X11 backend requires XTEST but no raw input device permissions. On other dis
 
 ### Wayland setup
 
-On Ubuntu or Debian:
+On Ubuntu or Debian (system Python is required for the installed worker):
 
 ```bash
-sudo apt install python3 python3-evdev
+sudo apt install python3 python3-evdev sudo
 ```
 
-On other distributions, install Python evdev using your package manager or install `evdev` in a virtual environment. This backend requires access to the physical mouse and keyboard event devices, plus write access to `/dev/uinput`.
+On other distributions, install the equivalent system packages. The installer targets Linux systems with udev, an `input` group for physical input devices, and standard `sudo`, `useradd`, `runuser`, `pgrep` and `modprobe` utilities. Install the system package rather than a user-local Python package for the worker.
 
-Check your distribution's input device permissions first:
+Download or clone the complete repository, review the installer and worker code, then run from its directory:
 
 ```bash
-ls -l /dev/input/event* /dev/uinput
-id
+sudo sh install-wayland.sh
 ```
 
-If your distribution uses the `input` group for its event devices and you accept the security implications below, configure group membership and uinput access:
+The installer creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does not install a sudoers rule or grant your desktop user any new group membership. Re-run the installer after updating the worker; stop any running worker first.
+
+Launch normally from a terminal in your graphical session:
 
 ```bash
-sudo usermod -aG input "$USER"
-sudo modprobe uinput
-echo 'KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-refragmented-uinput.rules
+python3 refragmented-linux.py --backend evdev
+```
+
+The companion invokes the protected worker as the dedicated account using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. With ordinary password-based sudo policy, this prompts for a password at each launch. Your account must already be authorized by the administrator to run this command as the service account. No passwordless rule is installed or recommended. The worker never runs as root, launches Wine, or accepts arbitrary input-injection commands. Wine starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
+
+**Security and limitations:** The worker still reads raw input devices and can create synthetic input while authorized; this is not compositor-level isolation. Only install trusted releases, and only authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion or Wine as root.
+
+#### Migrating from older Wayland instructions
+
+If you previously installed this project's passwordless sudoers drop-in, remove it and validate the remaining sudo configuration:
+
+```bash
+sudo rm -f /etc/sudoers.d/refragmented
+sudo visudo -c
+```
+
+If you previously added your desktop user to the `input` group solely for this helper, remove that membership:
+
+```bash
+sudo gpasswd -d "$USER" input
+```
+
+If you created the old `/etc/udev/rules.d/99-refragmented-uinput.rules` solely for this helper, remove it. An even earlier setup used `/etc/udev/rules.d/99-uinput.rules`; inspect that file and remove it only if it was created solely for this project. Do not remove another application's rules or group grants.
+
+```bash
+sudo rm -f /etc/udev/rules.d/99-refragmented-uinput.rules
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
+sudo udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput
 ```
 
-Log out completely and log back in for the new group membership to take effect. Check the device permissions again. If your distribution does not use the `input` group or does not load uinput automatically, follow its device permission and module-loading documentation. Do not make the devices world-writable.
+Install or reinstall the new worker after removing old rules. Fully log out of all sessions and back in (or reboot) after removing group membership: already-running processes retain their old supplementary groups. Check `id -nG` in a new terminal and inspect `/dev/uinput` permissions. The worker's group should be `refragmented-input` and its mode should be `0660`; if other rules override this, consult your administrator.
 
-**Security:** Membership in the input group can expose raw keyboard and mouse input across your desktop to every process running as your user. Access to uinput also permits synthetic input. This is not isolated to the helper or the game. Only grant these permissions if you accept that risk. Do not run the helper or Wine as root, and do not add a passwordless sudoers rule for the script. X11 users do not need these permissions.
+#### Removing the worker
 
-If you previously created the `/etc/sudoers.d/refragmented` rule from an earlier version of these instructions, remove that specific rule with `sudo rm /etc/sudoers.d/refragmented` and validate the remaining configuration with `sudo visudo -c`. If you no longer use evdev and added the input group or udev rule solely for this helper, remove those grants as well.
+Stop the companion and run:
+
+```bash
+sudo sh uninstall-wayland.sh
+```
+
+This removes the dedicated account, installed worker, and the project's new udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
 
 Wayland capture operates globally, not just in the game. Press F8 to release the mouse and disable custom controls before switching applications. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
 ## Quick start
 
-Download `refragmented-linux.py` from this repository and run it from a terminal:
+For X11, download `refragmented-linux.py`; for Wayland, install the worker as described above first. Run the companion from a terminal:
 
 ```bash
 python3 refragmented-linux.py
@@ -193,7 +223,7 @@ Run the helper from your graphical desktop session. The X11 backend requires an 
 
 ### Permission denied opening input devices / uinput
 
-Follow the Wayland setup above. Make sure the permission changes have taken effect in your current login session. Do not launch the helper with sudo to work around permission errors.
+Follow the Wayland setup above, confirm the worker is installed, and check its service-account permissions and your sudo authorization. If migrating, remove old grants and conflicting rules as documented. Do not launch the companion with sudo to work around permission errors.
 
 ### The launcher opens but the game does not start
 
