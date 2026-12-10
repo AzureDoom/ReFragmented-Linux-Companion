@@ -7,6 +7,7 @@ No game executable modifications are required. The toolkit does not distribute t
 ## Features
 
 - Mouse-controlled camera using the game's existing camera key bindings.
+- Optional `--scroll-zoom` mode (and in-game **F9** hotkey toggle) to detach vertical camera keys (`I`/`K`) from vertical mouse motion and bind them to the mouse scroll wheel instead, tunable via `--scroll-step`.
 - Left, right, and middle mouse button mappings, plus Tab and Space aliases.
 - F8 mouse capture toggle with automatic capture retries and debouncing on X11.
 - Automatic game process and window detection from `Re-Fragment.exe` (via `WM_CLASS`, `_NET_WM_PID`, and Wine prefix `/proc` matching, surviving version/title changes across patches).
@@ -115,7 +116,7 @@ chmod +x refragmented-linux.py
 ./refragmented-linux.py
 ```
 
-The script checks your installation and starts the Wine launcher automatically if validation passes. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse.
+The script checks your installation and starts the Wine launcher automatically if validation passes. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse. Press **F9** while focused in-game to toggle whether `I` and `K` are controlled by vertical mouse movement or the mouse scroll wheel.
 
 ## First-time Wine setup
 
@@ -157,13 +158,15 @@ Adjust the prefix if you use a custom one. This is a launcher runtime workaround
 | Input | Action |
 | --- | --- |
 | W / A / S / D | Movement |
-| Mouse movement | Camera (while captured) |
+| Mouse movement | Camera (horizontal & vertical by default; horizontal only when scroll zoom mode is active) |
+| Mouse scroll wheel | Vertical camera / zoom (`I` / `K`) when scroll zoom mode is active |
 | Left mouse button | Circle / confirm (X) |
 | Right mouse button | Cross / cancel (Z) |
 | Middle mouse button | Square (F) |
 | Tab | Triangle / menu (M) |
 | Space | Cross (Z) |
 | F8 | Toggle mouse capture |
+| F9 | Toggle scroll wheel mode (`I`/`K` on scroll wheel vs. vertical mouse movement) |
 
 On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled and the game window is focused; F8 or switching away from the game releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
 
@@ -174,7 +177,9 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | Option | Description | Default |
 | --- | --- | --- |
 | `--sensitivity FLOAT` | Positive mouse sensitivity multiplier | `1.0` |
-| `--invert-y` | Reverse vertical camera movement | Off |
+| `--invert-y` | Reverse vertical camera / scroll direction | Off |
+| `--scroll-zoom` | Start with `I`/`K` keys detached from vertical mouse movement and mapped to the scroll wheel instead (toggleable in-game with `F9`) | Off |
+| `--scroll-step FLOAT` | Positive multiplier for scroll wheel `I`/`K` key hold duration | `1.0` |
 | `--wine-prefix PATH` | Select a Wine prefix | `~/.wine-refragmented` |
 | `--install-dir PATH` | Override installation directory (inside prefix `drive_c`) | `drive_c/Games/Re-Fragmented` within the prefix |
 | `--no-launch` | Run only the input helper; skips installation validation unless combined with `--check-only` | Off |
@@ -189,6 +194,7 @@ Examples:
 ```bash
 python3 refragmented-linux.py --sensitivity 1.5
 python3 refragmented-linux.py --invert-y
+python3 refragmented-linux.py --scroll-zoom --scroll-step 1.5
 python3 refragmented-linux.py --check-only
 python3 refragmented-linux.py --no-launch
 python3 refragmented-linux.py --backend evdev
