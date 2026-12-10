@@ -1,6 +1,6 @@
 # ReFragmented Linux Toolkit
 
-An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine, Proton, and Proton-GE installation setup, automatic launcher startup, and improved mouse and keyboard controls with a single-script X11 backend and an optional installed Wayland input worker.
+An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine, Proton, and Proton-GE installation setup, automatic launcher startup, desktop/Steam shortcut creation, and improved mouse and keyboard controls with a single-script X11 backend and an optional installed Wayland input worker.
 
 No game executable modifications are required. The toolkit does not distribute the game or its assets.
 
@@ -18,6 +18,8 @@ No game executable modifications are required. The toolkit does not distribute t
 - Configurable mouse sensitivity and vertical inversion.
 - Automatic detection of **Wine**, **Valve Proton**, and **Proton-GE** (`GE-Proton`), with an interactive `1, 2, 3...` menu when multiple prefixes, runners, or Proton builds are detected.
 - Automatic save prompt whenever `~/.config/refragmented-linux/config.json` does not exist yet (plus `--save-defaults`), storing your preferred runner, prefix, Proton build, and input options for unattended future launches.
+- Built-in `.desktop` application menu and Steam non-Steam game shortcut creator (`--create-shortcuts`, `--desktop-icon`, `--remove-shortcuts`) with automatic terminal handling for first-time runs and password-protected Wayland authorization.
+- Full interactive toolkit cleanup (`--cleanup`) with an itemized warning and confirmation prompt to uninstall the Wayland worker (`wayland-worker.sh --uninstall`), delete `config.json`, and remove all created shortcuts.
 - Installation validation, symbolic link detection, and guided setup commands.
 - Backend-specific dependency checks for Wine/Proton, Python Xlib/XTEST or Python evdev.
 
@@ -74,7 +76,7 @@ or directly from the worker helper's directory:
 sudo sh wayland-worker.sh --reinstall
 ```
 
-`--reinstall` (and `--reinstall-worker`) removes the existing worker script, udev/module rules, and `refragmented-input` service account, then runs a fresh `--install` (automatically preserving passwordless mode if `/etc/sudoers.d/refragmented-worker` was already configured). Use `sudo sh wayland-worker.sh --reinstall-passwordless` to perform a clean reinstall and enable or re-confirm the scoped passwordless `sudoers` rule.
+`--reinstall` (and `--reinstall-worker`) removes the existing worker script, udev/module rules, `refragmented-input` service account, and any existing `sudoers` drop-in, then runs a fresh `--install` from scratch without preserving prior settings. Use `sudo sh wayland-worker.sh --reinstall-passwordless` to perform a clean reinstall and enable or re-confirm the scoped passwordless `sudoers` rule.
 
 #### Optional: Scoped passwordless launch (`--install-passwordless`)
 
@@ -119,9 +121,9 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput
 ```
 
-Install or reinstall the new worker after removing old rules. Fully log out of all sessions and back in (or reboot) after removing group membership: already-running processes retain their old supplementary groups. Check `id -nG` in a new terminal and inspect `/dev/uinput` permissions. The worker's group should be `refragmented-input` and its mode should be `0660`; if other rules override this, consult your administrator.
+Install or reinstall the new worker after removing old rules (`sudo sh wayland-worker.sh --reinstall`). Fully log out of all sessions and back in (or reboot) after removing group membership: already-running processes retain their old supplementary groups. Check `id -nG` in a new terminal and inspect `/dev/uinput` permissions. The worker's group should be `refragmented-input` and its mode should be `0660`; if other rules override this, consult your administrator.
 
-#### Removing the worker
+#### Removing the worker & Full Cleanup
 
 Stop the companion and run:
 
@@ -130,6 +132,14 @@ sudo sh wayland-worker.sh --uninstall
 ```
 
 This removes the dedicated account, installed worker, optional `/etc/sudoers.d/refragmented-worker` rule, and the project's udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
+
+To perform a complete cleanup of the toolkit in one step—uninstalling the Wayland worker (`sudo sh wayland-worker.sh --uninstall`), deleting `~/.config/refragmented-linux/config.json`, and removing all created `.desktop` entries, wrapper scripts, and Steam shortcuts—run:
+
+```bash
+python3 refragmented-linux.py --cleanup
+```
+
+`--cleanup` displays an itemized warning of everything that will be removed (noting that your Wine/Proton prefix and game files are left untouched) and requires an interactive `y/N` confirmation before making changes.
 
 Wayland capture automatically ungrabs the mouse and disables custom controls whenever the game window loses focus, closes, or is not running. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
@@ -150,6 +160,39 @@ chmod +x refragmented-linux.py
 
 On Wayland, if the input worker is not installed yet, the script will offer to run `wayland-worker.sh` via `sudo` automatically. Next, it detects whether you have Wine, Proton, or Proton-GE installed (presenting a `1, 2, 3...` prompt if multiple options are found), offers to save your resolved configuration if `~/.config/refragmented-linux/config.json` does not exist yet, validates your installation, and starts the launcher. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse. Press **F9** while focused in-game to toggle whether `I` and `K` are controlled by vertical mouse movement or the mouse scroll wheel.
 
+### Creating Desktop & Steam Shortcuts
+
+You can register **ReFragmented** in your desktop application menu (`~/.local/share/applications/refragmented-linux.desktop`) and Steam Library (as a non-Steam game in `shortcuts.vdf`) in one step:
+
+```bash
+python3 refragmented-linux.py --create-shortcuts
+```
+
+To also place a launcher icon in your `~/Desktop` folder, add `--desktop-icon`:
+
+```bash
+python3 refragmented-linux.py --create-shortcuts --desktop-icon
+```
+
+Any launch flags passed alongside `--create-shortcuts` (such as `--sensitivity 1.5`, `--invert-y`, `--scroll-zoom`, `--runner`, `--wine-prefix`, or `--backend evdev`) are saved into the launcher wrapper (`~/.local/share/refragmented-linux/launch-refragmented.sh`).
+
+At launch time, the wrapper automatically decides whether to open a terminal window:
+- **First-time run** (`~/.config/refragmented-linux/config.json` does not exist yet): Always opens a terminal so you can complete runner/prefix selection and answer the save prompt.
+- **Password required** (e.g., Wayland `evdev` backend when `sudo` requires authentication): Opens a terminal so you can enter your password.
+- **No password required and `config.json` already exists** (e.g., X11 backend, or Wayland with passwordless `sudo`): Launches silently without opening a terminal window.
+
+Restart Steam if it is running so the new non-Steam shortcut appears in your Library. To remove the generated `.desktop` files, wrapper script, and Steam shortcut later:
+
+```bash
+python3 refragmented-linux.py --remove-shortcuts
+```
+
+Or to remove the shortcuts, saved `config.json`, and installed Wayland worker together with a confirmation prompt:
+
+```bash
+python3 refragmented-linux.py --cleanup
+```
+
 ### Saving defaults for unattended launches
 
 Whenever `~/.config/refragmented-linux/config.json` does not exist yet (and `--non-interactive` is not passed), `refragmented-linux.py` displays your resolved runner and prefix and automatically prompts **`Save this configuration as your default for future launches? [Y/n]:`**. Answering `Y` (or pressing Enter) writes `~/.config/refragmented-linux/config.json`.
@@ -161,10 +204,7 @@ You can also pass `--save-defaults` explicitly at any time to save or overwrite 
 python3 refragmented-linux.py --runner wine --save-defaults
 
 # Or save a specific Proton-GE build and prefix without launching yet
-python3 refragmented-linux.py --runner proton \
-    --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" \
-    --wine-prefix "$HOME/.proton-refragmented" \
-    --save-defaults --check-only
+python3 refragmented-linux.py --runner proton     --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27"     --wine-prefix "$HOME/.proton-refragmented"     --save-defaults --check-only
 ```
 
 Once `~/.config/refragmented-linux/config.json` exists, subsequent runs (`python3 refragmented-linux.py`) automatically load and reuse your saved runner, prefix, Proton build, backend, and sensitivity/scroll preferences without prompting again. Explicit command-line flags always override saved defaults for that session. Use `--show-defaults` to inspect the saved config or `--clear-defaults` to reset it (which will trigger the save prompt again on the next interactive run).
@@ -192,8 +232,7 @@ If the launcher reports **Linked installation paths are unsupported**, or your g
 export WINEPREFIX="$HOME/.wine-refragmented"
 wineboot -u
 mkdir -p "$WINEPREFIX/drive_c/Games/Re-Fragmented"
-cp -rL "$HOME/Downloads/Re-Fragmented/." \
-    "$WINEPREFIX/drive_c/Games/Re-Fragmented/"
+cp -rL "$HOME/Downloads/Re-Fragmented/."     "$WINEPREFIX/drive_c/Games/Re-Fragmented/"
 cd "$WINEPREFIX/drive_c/Games/Re-Fragmented"
 wine 'C:\Games\Re-Fragmented\Re-Fragment Launcher.exe'
 ```
@@ -228,8 +267,7 @@ Proton stores its Wine prefix inside a `pfx/` subdirectory of the `STEAM_COMPAT_
 
    ```bash
    mkdir -p "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented"
-   cp -rL "$HOME/Downloads/Re-Fragmented/." \
-       "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented/"
+   cp -rL "$HOME/Downloads/Re-Fragmented/."        "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented/"
    ```
 
 3. **Launch directly with the helper:**
@@ -240,9 +278,7 @@ Proton stores its Wine prefix inside a `pfx/` subdirectory of the `STEAM_COMPAT_
    python3 refragmented-linux.py
 
    # Or target a specific Proton prefix / build directly (add --save-defaults to remember it)
-   python3 refragmented-linux.py \
-       --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" \
-       --wine-prefix "$HOME/.proton-refragmented"
+   python3 refragmented-linux.py        --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27"        --wine-prefix "$HOME/.proton-refragmented"
    ```
 
 > **Important notes for both Wine and Proton:** Use a real, non-symlinked destination directory inside `drive_c`. The `-L` option follows symbolic links while copying; the original installation remains intact. Copying into an existing directory can overwrite files, so back up any existing installation or configuration first. The toolkit does not install Wine, Proton, or .NET runtimes, download the game, or automatically copy files.
@@ -281,6 +317,10 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--save-defaults` | Save the resolved runner, prefix, Proton build, backend, and control options to `~/.config/refragmented-linux/config.json` (also offered automatically whenever `config.json` does not exist yet) | Off |
 | `--show-defaults` | Display currently saved defaults in `~/.config/refragmented-linux/config.json` and exit | Off |
 | `--clear-defaults` | Delete `~/.config/refragmented-linux/config.json` and exit | Off |
+| `--create-shortcuts` | Create a `.desktop` application entry and Steam non-Steam game shortcut, then exit | Off |
+| `--desktop-icon` | Also copy the `.desktop` shortcut to `~/Desktop` when using `--create-shortcuts` | Off |
+| `--remove-shortcuts` | Remove created `.desktop` files, launcher wrapper, and Steam shortcuts, then exit | Off |
+| `--cleanup` | Prompt for `y/N` confirmation, uninstall the Wayland worker (`wayland-worker.sh --uninstall`), and remove `config.json` and all created shortcuts | Off |
 | `--reinstall-worker` | Reinstall the isolated Wayland input worker via `wayland-worker.sh --reinstall` and exit | Off |
 | `--non-interactive` | Automatically choose option #1 without prompting when multiple runners, prefixes, or Proton builds are found | Off |
 | `--install-dir PATH` | Override installation directory (inside `drive_c`, or `pfx/drive_c` for Proton) | Saved default or `drive_c/Games/Re-Fragmented` within the prefix |
@@ -299,6 +339,9 @@ python3 refragmented-linux.py --runner wine --save-defaults
 python3 refragmented-linux.py --runner proton --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" --save-defaults --check-only
 python3 refragmented-linux.py --show-defaults
 python3 refragmented-linux.py --clear-defaults
+python3 refragmented-linux.py --create-shortcuts --desktop-icon
+python3 refragmented-linux.py --remove-shortcuts
+python3 refragmented-linux.py --cleanup
 python3 refragmented-linux.py --reinstall-worker
 python3 refragmented-linux.py --non-interactive
 python3 refragmented-linux.py --sensitivity 1.5
