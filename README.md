@@ -1,27 +1,30 @@
 # ReFragmented Linux Toolkit
 
-An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine installation setup, automatic launcher startup, and improved mouse and keyboard controls with a single-script X11 backend and an optional installed Wayland input worker.
+An unofficial Linux companion utility for [.hack//Re-Fragment](https://discord.gg/nSXtMQHRjs) that combines guided Wine, Proton, and Proton-GE installation setup, automatic launcher startup, and improved mouse and keyboard controls with a single-script X11 backend and an optional installed Wayland input worker.
 
 No game executable modifications are required. The toolkit does not distribute the game or its assets.
 
 ## Features
 
 - Mouse-controlled camera using the game's existing camera key bindings.
+- Optional `--scroll-zoom` mode (and in-game **F9** hotkey toggle) to detach vertical camera keys (`I`/`K`) from vertical mouse motion and bind them to the mouse scroll wheel instead, tunable via `--scroll-step`.
 - Left, right, and middle mouse button mappings, plus Tab and Space aliases.
 - F8 mouse capture toggle with automatic capture retries and debouncing on X11.
-- Automatic mouse release when the game loses focus on X11.
-- Native Wayland support through a separately authorized evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
-- Automatic helper shutdown when the Wine prefix exits.
+- Automatic game process and window detection from `Re-Fragment.exe` (via `WM_CLASS`, `_NET_WM_PID`, and Wine/Proton prefix `/proc` matching, surviving version/title changes across patches).
+- Automatic mouse release and input lockdown when the game loses focus or exits on both X11 and Wayland.
+- Native Wayland support through a separately authorized, focus-locked evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Optional opt-in scoped passwordless worker authorization (`--install-passwordless`) with interactive security confirmation, defaulting to standard password-prompted `sudo` (`--install`).
+- Automatic helper shutdown when the Wine or Proton prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
-- Wine launcher startup using the correct installation directory.
+- Automatic detection of **Wine**, **Valve Proton**, and **Proton-GE** (`GE-Proton`), with an interactive `1, 2, 3...` menu when multiple prefixes, runners, or Proton builds are detected.
 - Installation validation, symbolic link detection, and guided setup commands.
-- Backend-specific dependency checks for Wine, Python Xlib/XTEST or Python evdev.
+- Backend-specific dependency checks for Wine/Proton, Python Xlib/XTEST or Python evdev.
 
 ## Requirements
 
 - Linux with an X11 or Wayland desktop session.
 - Python 3 and the dependency for your selected backend.
-- Wine installed and available on your PATH.
+- **Wine**, **Valve Proton**, or **Proton-GE** installed on your system (Wine available on your `PATH`, or Proton/Proton-GE installed via Steam or `compatibilitytools.d`).
 - Your own extracted, functional .hack//Re-Fragment installation.
 
 ### X11 setup
@@ -36,21 +39,31 @@ The X11 backend requires XTEST but no raw input device permissions. On other dis
 
 ### Wayland setup
 
-On Ubuntu or Debian (system Python is required for the installed worker):
+On Ubuntu, Debian, or Pop!_OS (system Python is required for the installed worker, and `python3-xlib` is required so the companion can verify XWayland game window focus):
 
 ```bash
-sudo apt install python3 python3-evdev sudo
+sudo apt install python3 python3-evdev python3-xlib sudo
 ```
 
 On other distributions, install the equivalent system packages. The installer targets Linux systems with udev, an `input` group for physical input devices, and standard `sudo`, `useradd`, `runuser`, `pgrep` and `modprobe` utilities. Install the system package rather than a user-local Python package for the worker.
 
-Download or clone the complete repository, review the installer and worker code, then run from its directory:
+Download or extract the toolkit, review the script code, then run from its directory:
 
 ```bash
-sudo sh install-wayland.sh
+sudo sh wayland-worker.sh --install
 ```
 
-The installer creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does not install a sudoers rule or grant your desktop user any new group membership. Re-run the installer after updating the worker; stop any running worker first.
+The default `--install` creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does **not** install a sudoers rule or grant your desktop user any new group membership, so `sudo` will prompt for your password at each launch. Re-run `sudo sh wayland-worker.sh --install` after updating the script; stop any running worker first.
+
+#### Optional: Scoped passwordless launch (`--install-passwordless`)
+
+If you prefer not to type your password every time you launch the game on Wayland, you can opt into a narrowly scoped `sudoers` rule (`/etc/sudoers.d/refragmented-worker`):
+
+```bash
+sudo sh wayland-worker.sh --install-passwordless
+```
+
+This displays a security notice explaining the exact rule and residual risks, and requires interactive confirmation (`[y/N]`) before writing `/etc/sudoers.d/refragmented-worker` (validated with `visudo -cf`). Your desktop user still receives **no** direct `input` group membership or `/dev/uinput` permissions, and the rule permits running **only** `/usr/bin/python3 -I -u /usr/local/libexec/refragmented/input-worker.py` as `refragmented-input`. Declining the prompt—or re-running `sudo sh wayland-worker.sh --install`—removes the drop-in and returns to standard password-prompted mode.
 
 Launch normally from a terminal in your graphical session:
 
@@ -58,13 +71,13 @@ Launch normally from a terminal in your graphical session:
 python3 refragmented-linux.py --backend evdev
 ```
 
-The companion invokes the protected worker as the dedicated account using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. With ordinary password-based sudo policy, this prompts for a password at each launch. Your account must already be authorized by the administrator to run this command as the service account. No passwordless rule is installed or recommended. The worker never runs as root, launches Wine, or accepts arbitrary input-injection commands. Wine starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
+By default, the companion invokes the protected worker using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. If you opted into `--install-passwordless` and `sudo -n -l` verifies the scoped rule is active, the companion automatically uses `sudo -n` instead. The worker never runs as root, launches Wine/Proton, or accepts arbitrary input-injection commands. Wine or Proton starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
 
-**Security and limitations:** The worker still reads raw input devices and can create synthetic input while authorized; this is not compositor-level isolation. Only install trusted releases, and only authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion or Wine as root.
+**Security and limitations:** The Wayland worker is fail-closed and locked to the game: the companion verifies that `Re-Fragment.exe` is running in the target Wine or Proton prefix and that the game window (`re-fragment.exe`) is actively focused before allowing mouse capture or virtual key injection. If the game loses focus or exits, the worker immediately releases the mouse and all virtual keys. However, while authorized, the worker still has raw device permissions; only install trusted releases and authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion, Wine, or Proton as root.
 
 #### Migrating from older Wayland instructions
 
-If you previously installed this project's passwordless sudoers drop-in, remove it and validate the remaining sudo configuration:
+If you previously installed an older, broad passwordless sudoers drop-in, remove it and validate the remaining sudo configuration:
 
 ```bash
 sudo rm -f /etc/sudoers.d/refragmented
@@ -92,12 +105,12 @@ Install or reinstall the new worker after removing old rules. Fully log out of a
 Stop the companion and run:
 
 ```bash
-sudo sh uninstall-wayland.sh
+sudo sh wayland-worker.sh --uninstall
 ```
 
-This removes the dedicated account, installed worker, and the project's new udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
+This removes the dedicated account, installed worker, optional `/etc/sudoers.d/refragmented-worker` rule, and the project's udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
 
-Wayland capture operates globally, not just in the game. Press F8 to release the mouse and disable custom controls before switching applications. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
+Wayland capture automatically ungrabs the mouse and disables custom controls whenever the game window loses focus, closes, or is not running. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
 ## Quick start
 
@@ -114,9 +127,13 @@ chmod +x refragmented-linux.py
 ./refragmented-linux.py
 ```
 
-The script checks your installation and starts the Wine launcher automatically if validation passes. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse.
+The script automatically detects whether you have Wine, Proton, or Proton-GE installed (and presents a `1, 2, 3...` prompt if multiple options are found), validates your installation, and starts the launcher. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse. Press **F9** while focused in-game to toggle whether `I` and `K` are controlled by vertical mouse movement or the mouse scroll wheel.
 
-## First-time Wine setup
+## First-time runner setup (Wine, Proton, or Proton-GE)
+
+You can run the game using either standalone **Wine** or **Valve Proton / Proton-GE**.
+
+### Option A: Standalone Wine setup
 
 The default Wine prefix is `~/.wine-refragmented`, and the expected installation is:
 
@@ -141,58 +158,114 @@ cd "$WINEPREFIX/drive_c/Games/Re-Fragmented"
 wine 'C:\Games\Re-Fragmented\Re-Fragment Launcher.exe'
 ```
 
-Adjust the source path as needed. Use a real, non-symlinked destination directory. The `-L` option follows symbolic links while copying; the original installation remains intact. Copying into an existing directory can overwrite files, so back up any existing installation or configuration first.
-
-Complete any required Wine runtime and game launcher setup, then close the launcher and rerun the helper. If a fresh Wine prefix needs .NET Framework 4.8 for the launcher, you can try the following with Winetricks installed:
+If a fresh Wine prefix needs .NET Framework 4.8 for the launcher, you can try the following with Winetricks installed:
 
 ```bash
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 ```
 
-Adjust the prefix if you use a custom one. This is a launcher runtime workaround, not a requirement for the input helper. The toolkit does not install Wine, download the game, install .NET runtimes, or automatically copy files.
+### Option B: Valve Proton or Proton-GE setup
+
+Proton stores its Wine prefix inside a `pfx/` subdirectory of the `STEAM_COMPAT_DATA_PATH` folder. When using Proton or Proton-GE, the expected layout is:
+
+```text
+~/.proton-refragmented/
+└── pfx/
+    └── drive_c/
+        └── Games/
+            └── Re-Fragmented/
+                ├── Re-Fragment Launcher.exe
+                └── Data/
+                    └── Re-Fragment.exe
+```
+
+1. **Install Proton or Proton-GE:**
+   - **Official Valve Proton:** Install any Proton version through Steam (stored under `~/.local/share/Steam/steamapps/common/Proton *`).
+   - **Proton-GE (`GE-Proton`):** Extract a release archive (via ProtonUp-Qt or manually) into `~/.local/share/Steam/compatibilitytools.d/` (e.g., `~/.local/share/Steam/compatibilitytools.d/GE-Proton9-27`).
+   - When multiple Proton or Proton-GE builds are installed, `refragmented-linux.py` lists them in a `1, 2, 3...` interactive selection menu (sorted with newest **Proton-GE** builds first).
+2. **Initialize the Proton prefix and copy the game:**
+   Assuming your extracted game files are in `~/Downloads/Re-Fragmented`:
+
+   ```bash
+   export STEAM_COMPAT_DATA_PATH="$HOME/.proton-refragmented"
+   export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+   mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented"
+   cp -rL "$HOME/Downloads/Re-Fragmented/." \
+       "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented/"
+   cd "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented"
+   "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27/proton" run "Re-Fragment Launcher.exe"
+   ```
+
+3. **Launch with the helper:**
+   Once the launcher opens and initializes the prefix, close it and launch through `refragmented-linux.py`:
+
+   ```bash
+   # Auto-detect Wine/Proton and prompt if multiple options exist
+   python3 refragmented-linux.py
+
+   # Or target a specific Proton prefix / build directly
+   python3 refragmented-linux.py \
+       --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" \
+       --wine-prefix "$HOME/.proton-refragmented"
+   ```
+
+> **Important notes for both Wine and Proton:** Use a real, non-symlinked destination directory inside `drive_c`. The `-L` option follows symbolic links while copying; the original installation remains intact. Copying into an existing directory can overwrite files, so back up any existing installation or configuration first. The toolkit does not install Wine, Proton, or .NET runtimes, download the game, or automatically copy files.
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
 | W / A / S / D | Movement |
-| Mouse movement | Camera (while captured) |
+| Mouse movement | Camera (horizontal & vertical by default; horizontal only when scroll zoom mode is active) |
+| Mouse scroll wheel | Vertical camera / zoom (`I` / `K`) when scroll zoom mode is active |
 | Left mouse button | Circle / confirm (X) |
 | Right mouse button | Cross / cancel (Z) |
 | Middle mouse button | Square (F) |
 | Tab | Triangle / menu (M) |
 | Space | Cross (Z) |
 | F8 | Toggle mouse capture |
+| F9 | Toggle scroll wheel mode (`I`/`K` on scroll wheel vs. vertical mouse movement) |
 
-On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled; F8 releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
+On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled and the game window is focused; F8 or switching away from the game releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
 
-Press Ctrl+C in the helper's terminal to stop it and release captured input. This does not intentionally close the game. By default, the helper waits for the launcher process and then for the selected Wine prefix to exit, including any other Wine programs running in that prefix. Use `--no-auto-exit` to keep the helper running. With `--no-launch`, automatic exit monitoring is disabled.
+Press Ctrl+C in the helper's terminal to stop it and release captured input. This does not intentionally close the game. By default, the helper waits for the launcher process and then for the selected Wine or Proton prefix to exit, including any other programs running in that prefix. Use `--no-auto-exit` to keep the helper running. With `--no-launch`, automatic exit monitoring is disabled.
 
 ## Command-line options
 
 | Option | Description | Default |
 | --- | --- | --- |
 | `--sensitivity FLOAT` | Positive mouse sensitivity multiplier | `1.0` |
-| `--invert-y` | Reverse vertical camera movement | Off |
-| `--wine-prefix PATH` | Select a Wine prefix | `~/.wine-refragmented` |
-| `--install-dir PATH` | Override installation directory (inside prefix `drive_c`) | `drive_c/Games/Re-Fragmented` within the prefix |
+| `--invert-y` | Reverse vertical camera / scroll direction | Off |
+| `--scroll-zoom` | Start with `I`/`K` keys detached from vertical mouse movement and mapped to the scroll wheel instead (toggleable in-game with `F9`) | Off |
+| `--scroll-step FLOAT` | Positive multiplier for scroll wheel `I`/`K` key hold duration | `1.0` |
+| `--runner {auto,wine,proton}` | Select compatibility runner (`auto` detects available runners and prompts `1, 2, 3...` if multiple exist) | `auto` |
+| `--proton-path PATH` | Path to a Proton or Proton-GE directory containing the `proton` executable | Auto-detected / prompted |
+| `--steam-path PATH` | Override Steam installation path used for `STEAM_COMPAT_CLIENT_INSTALL_PATH` | Auto-detected |
+| `--wine-prefix PATH` | Select a Wine prefix or Proton `compatdata` directory | Auto-detected / prompted |
+| `--non-interactive` | Automatically choose option #1 without prompting when multiple runners, prefixes, or Proton builds are found | Off |
+| `--install-dir PATH` | Override installation directory (inside `drive_c`, or `pfx/drive_c` for Proton) | `drive_c/Games/Re-Fragmented` within the prefix |
 | `--no-launch` | Run only the input helper; skips installation validation unless combined with `--check-only` | Off |
-| `--check-only` | Validate installation and Wine availability without opening an input backend or launching | Off |
-| `--title TEXT` | Case-insensitive game window title substring (X11 only) | `re-fragment` |
+| `--check-only` | Validate installation and Wine/Proton availability without opening an input backend or launching | Off |
+| `--title TEXT` | Optional case-insensitive window title substring override (auto-detected from `Re-Fragment.exe` PID and `WM_CLASS` by default) | `None` |
 | `--help` | Display available arguments | — |
-| `--no-auto-exit` | Keep running after the Wine prefix exits | Off |
+| `--no-auto-exit` | Keep running after the Wine or Proton prefix exits | Off |
 | `--backend {auto,x11,evdev}` | Automatically detect the session or force a specific input backend | `auto` |
 
 Examples:
 
 ```bash
+python3 refragmented-linux.py
+python3 refragmented-linux.py --non-interactive
 python3 refragmented-linux.py --sensitivity 1.5
 python3 refragmented-linux.py --invert-y
+python3 refragmented-linux.py --scroll-zoom --scroll-step 1.5
 python3 refragmented-linux.py --check-only
 python3 refragmented-linux.py --no-launch
 python3 refragmented-linux.py --backend evdev
 python3 refragmented-linux.py --backend x11 --no-auto-exit
 python3 refragmented-linux.py --wine-prefix "$HOME/.wine-custom"
+python3 refragmented-linux.py --runner proton --wine-prefix "$HOME/.proton-refragmented"
+python3 refragmented-linux.py --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" --wine-prefix "$HOME/.proton-refragmented"
 ```
 
 ## Troubleshooting
@@ -201,9 +274,13 @@ python3 refragmented-linux.py --wine-prefix "$HOME/.wine-custom"
 
 Install Python Xlib for the Python interpreter you are using. On Ubuntu-based distributions, use `sudo apt install python3-xlib` with the system Python.
 
+### Proton / Proton-GE not found
+
+If `--runner proton` reports that Proton or Proton-GE was not found, verify that Proton is installed in `~/.local/share/Steam/steamapps/common/` or Proton-GE is extracted in `~/.local/share/Steam/compatibilitytools.d/`, or pass `--proton-path /path/to/GE-Proton` explicitly. If Steam is installed in a non-standard location or via Flatpak, pass `--steam-path` as well.
+
 ### Linked installation paths are unsupported
 
-Follow the first-time Wine setup above. The launcher may reject linked directories or files; placing the installation directly inside the Wine C: drive resolved this issue in the original setup.
+Follow the first-time runner setup above. The launcher may reject linked directories or files; placing the installation directly inside the Wine or Proton `drive_c` resolved this issue in the original setup.
 
 ### Wine logs `CoGetContextToken apartment not initialised`
 
@@ -213,9 +290,9 @@ This COM message may be secondary to another launcher error. Check the launcher 
 
 Make sure the actual game window is focused, not the launcher. Press and release F8.
 
-On X11, the helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. Check whether another application holds the pointer. If the game title differs, use `--title` with the appropriate substring.
+On X11, the helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. Check whether another application holds the pointer. The helper automatically detects the window via `Re-Fragment.exe` PID and `WM_CLASS`; if automatic detection fails, use `--title` with a window title substring.
 
-On evdev, check the terminal for capture errors and verify mouse, keyboard and uinput permissions. The helper requires a separate F8-capable keyboard event device and a relative mouse. If the last keyboard or captured mouse disconnects, capture is released; reconnect the devices and press F8 again. A newly connected mouse whose grab fails will not generate custom input. Toggle capture off and on to retry a failed grab.
+On evdev, check the terminal for capture errors and verify mouse, keyboard and uinput permissions. Ensure `Re-Fragment.exe` is running in the configured Wine or Proton prefix and the game window (`re-fragment.exe`) is actively focused (the worker will refuse to capture if unfocused). Make sure `python3-xlib` is installed so the companion can read XWayland window focus. The helper requires a separate F8-capable keyboard event device and a relative mouse. If the last keyboard or captured mouse disconnects, capture is released; reconnect the devices and press F8 again. A newly connected mouse whose grab fails will not generate custom input. Toggle capture off and on to retry a failed grab.
 
 ### Cannot connect to X11 / XTEST unavailable
 
@@ -227,12 +304,12 @@ Follow the Wayland setup above, confirm the worker is installed, and check its s
 
 ### The launcher opens but the game does not start
 
-Test the launcher independently using the same Wine prefix. The toolkit cannot repair missing game files, runtime dependencies, or launcher configuration errors.
+Test the launcher independently using the same Wine or Proton prefix. The toolkit cannot repair missing game files, runtime dependencies, or launcher configuration errors.
 
 ## Contributing
 
-Bug reports and improvements are welcome. When reporting a problem, include your Linux distribution, Wine version, desktop session type (X11 or Wayland), Python version, and relevant terminal output. Remove personal paths or sensitive information if necessary.
+Bug reports and improvements are welcome. When reporting a problem, include your Linux distribution, Wine/Proton version, desktop session type (X11 or Wayland), Python version, and relevant terminal output. Remove personal paths or sensitive information if necessary.
 
 ## Disclaimer
 
-This is an unofficial community utility and is not affiliated with the developers or rights holders of .hack or Re-Fragment. Game files and required runtimes are not included. Compatibility may vary with Wine versions and desktop environments.
+This is an unofficial community utility and is not affiliated with the developers or rights holders of .hack or Re-Fragment. Game files and required runtimes are not included. Compatibility may vary with Wine/Proton versions and desktop environments.
