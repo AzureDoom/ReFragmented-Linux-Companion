@@ -1,30 +1,31 @@
 # Changelog
 
-All notable changes to the **ReFragmented Linux Toolkit** are documented in this file.
+All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
-## [Unreleased] - 2026-12-10
+## [Unreleased]
 
 ### Added
-- **Valve Proton & Proton-GE (`GE-Proton`) Support:**
-  - Added `--runner {auto,wine,proton}`, `--proton-path`, and `--steam-path` CLI options to `refragmented-linux.py`.
-  - Automatically discovers Valve Proton and Proton-GE builds across standard and Flatpak Steam `compatibilitytools.d` and `steamapps/common` directories (sorted newest/Proton-GE first).
-  - Handles Proton `pfx/drive_c` prefix structures, initializes `system32`/`syswow64` directories, configures `STEAM_COMPAT_DATA_PATH` and `STEAM_COMPAT_CLIENT_INSTALL_PATH`, and uses Proton's bundled `wineserver` for automatic exit monitoring.
-  - Updated `/proc` game process matching (`get_game_pids`) to detect `STEAM_COMPAT_DATA_PATH=` alongside `WINEPREFIX=`.
-- **Interactive Selection Menus & Unattended Mode:**
-  - Added numbered `1, 2, 3...` interactive selection menus when multiple game prefixes, compatibility runners, or Proton/Proton-GE builds are detected.
-  - Added `--non-interactive` to automatically pick option `#1` without prompting.
-- **Automatic Save Prompt & Persistent Default Configuration:**
-  - Added an interactive `Save this configuration as your default for future launches? [Y/n]:` prompt that runs whenever `~/.config/refragmented-linux/config.json` does not exist yet, saving the resolved runner, prefix, Proton build, backend, and input settings for unattended future launches.
-  - Added `--save-defaults`, `--show-defaults`, and `--clear-defaults` to explicitly save, inspect, or reset `~/.config/refragmented-linux/config.json`.
-  - Added `--no-invert-y` and `--no-scroll-zoom` flags to override saved boolean defaults per launch.
-- **Wayland Worker Auto-Install & Clean Reinstall:**
-  - Added automatic Wayland worker installation prompting (`ensure_wayland_worker_installed`) when `wayland-worker.sh` is found alongside `refragmented-linux.py` and the worker is not yet installed.
-  - Added `--reinstall` and `--reinstall-passwordless` flags (`do_reinstall`) to `wayland-worker.sh`, cleanly removing existing worker components and reinstalling while preserving passwordless `sudoers` configuration if already enabled.
-  - Added `--reinstall-worker` to `refragmented-linux.py` to invoke `wayland-worker.sh --reinstall` directly.
+
+#### Multi-Runner Support (System Wine, Valve Proton, Proton-GE, Lutris, Bottles, Heroic)
+- Added automatic runner discovery across standard Linux paths, Steam libraries (`libraryfolders.vdf`), Lutris runners, Bottles runners, and Heroic Wine/Proton installations.
+- Added `--runner` CLI option to select a runner by auto-detection, friendly name (e.g., `wine`, `Proton-GE`, `Proton Experimental`), or direct path to a `wine` binary or `proton` script.
+- Added `--list-runners` CLI option to inspect all discovered Wine and Proton runners and exit.
+- Added automatic Proton environment initialization (`STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_CLIENT_INSTALL_PATH`, and `compatdata/pfx` prefix mapping).
+- Added Proton lifecycle monitoring by polling running processes inside the target prefix when `wineserver -w` is unavailable or incompatible with the Proton build.
+
+#### Automatic Prefix & Game Installation Discovery
+- Added automatic scanning for existing prefixes containing `drive_c/Games/Re-Fragmented` across `~/.wine-refragmented`, `~/.wine`, Steam `compatdata`, Lutris prefixes, Bottles prefixes, and Heroic prefixes.
+- Added interactive selection prompts when multiple runners or prefixes are detected on a TTY.
+
+#### Automatic Save Prompt & Persistent Default Configuration
+- Added persistent configuration storage at `~/.config/refragmented-linux/config.json` (`$XDG_CONFIG_HOME/refragmented-linux/config.json`).
+- Added an automatic save prompt (`Save this configuration as your default for future launches? [Y/n]:`) that runs whenever `config.json` does not exist yet (even when only one runner and prefix are detected and no selection menu was shown), unless `--non-interactive` is passed.
+- Added automatic loading of saved `runner`, `wine_prefix`, and `install_dir` defaults on subsequent launches without re-prompting.
+- Added `--save-config` to explicitly save or overwrite default configuration values and `--non-interactive` to skip interactive selection and save prompts.
 
 ### Changed
-- Updated `README.md` with full setup guides for Valve Proton and Proton-GE, automatic save prompt behavior when no config exists, persistent configuration examples, interactive Wayland worker installation, and `--reinstall` / `--reinstall-worker` instructions.
-
-### Fixed
-- Added strict positive value validation for `--sensitivity` and `--scroll-step` inside the installed `/usr/local/libexec/refragmented/input-worker.py` script.
-- Wrapped `ui.close()` in an `OSError` handler during Wayland worker shutdown cleanup to prevent unhandled exceptions on exit.
+- **Launcher Execution**: Replaced hardcoded `wine` invocation with unified runner execution supporting both standard `wine` binaries and Valve Proton / Proton-GE `proton run` workflows.
+- **Prefix Path Resolution**: Normalized prefix paths so Proton `compatdata` directories automatically resolve their inner `pfx/` directory for `drive_c` validation and launcher startup.
+- **Wine Availability Validation**: Updated `--check-only` and startup checks to validate the selected Wine or Proton runner rather than requiring `wine` on `PATH`.
+- **Setup Guidance**: Updated `setup_help()` instructions to display runner-aware initialization and launch commands (`wineboot -u` / `wine` for Wine, or `STEAM_COMPAT_DATA_PATH` + `proton run` for Proton).
+- **Documentation**: Updated `README.md` with Proton / Proton-GE setup guides, runner/prefix auto-discovery details, persistent configuration instructions, and new CLI options (`--runner`, `--list-runners`, `--save-config`, `--non-interactive`).
