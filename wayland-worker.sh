@@ -73,6 +73,8 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('--sensitivity', type=float, default=1.0)
     p.add_argument('--invert-y', action='store_true')
+    p.add_argument('--scroll-zoom', action='store_true')
+    p.add_argument('--scroll-step', type=float, default=1.0)
     return p.parse_args()
 
 def is_keyboard(dev):
@@ -86,6 +88,7 @@ def is_mouse(dev):
 
 def main():
     args = parse_args()
+    scroll_zoom = args.scroll_zoom
     os.set_blocking(sys.stdin.fileno(), False)
     ui = UInput({e.EV_KEY: [e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_X, e.KEY_Z, e.KEY_F, e.KEY_M]},
                 name='refragmented-virtual-input')
@@ -172,7 +175,7 @@ def main():
             now = time.monotonic()
             dt = max(0., min(0.1, now - last_tick))
             last_tick = now
-            dx = 0; dy = 0
+            dx = 0; dy = 0; wheel = 0
 
             for fd in rlist:
                 if fd == sys.stdin.fileno():
@@ -199,6 +202,12 @@ def main():
                             if ev.code == e.KEY_F8 and ev.value == 1:
                                 if game_focused: set_capture(not captured)
                                 elif captured: set_capture(False)
+                            elif ev.code == e.KEY_F9 and ev.value == 1 and game_focused:
+                                scroll_zoom = not scroll_zoom
+                                rem[1] = 0.
+                                send_key(e.KEY_I, False)
+                                send_key(e.KEY_K, False)
+                                print(f'Scroll zoom (I/K on wheel): {scroll_zoom}', flush=True)
                             elif captured and game_focused and ev.value in (0, 1):
                                 if ev.code == e.KEY_TAB: send_key(e.KEY_M, ev.value == 1)
                                 elif ev.code == e.KEY_SPACE: set_z_source('space', ev.value == 1)
@@ -206,6 +215,7 @@ def main():
                             if ev.type == e.EV_REL:
                                 if ev.code == e.REL_X: dx += ev.value
                                 elif ev.code == e.REL_Y: dy += ev.value
+                                elif ev.code == e.REL_WHEEL: wheel += ev.value
                             elif ev.type == e.EV_KEY and ev.value in (0, 1):
                                 if ev.code == e.BTN_RIGHT:
                                     set_z_source('btn_right', ev.value == 1)
@@ -228,7 +238,10 @@ def main():
 
             if captured and game_focused:
                 rem[0] = max(-0.12, min(0.12, rem[0] + dx * args.sensitivity * .003))
-                rem[1] = max(-0.12, min(0.12, rem[1] + dy * args.sensitivity * .003 * (-1 if args.invert_y else 1)))
+                if scroll_zoom:
+                    rem[1] = max(-0.12, min(0.12, rem[1] - wheel * .05 * args.scroll_step * (-1 if args.invert_y else 1)))
+                else:
+                    rem[1] = max(-0.12, min(0.12, rem[1] + dy * args.sensitivity * .003 * (-1 if args.invert_y else 1)))
                 decay = dt * 1.0
                 for idx, neg, pos in [(0, e.KEY_J, e.KEY_L), (1, e.KEY_I, e.KEY_K)]:
                     v = rem[idx]; send_key(neg, v < -.001); send_key(pos, v > .001)
