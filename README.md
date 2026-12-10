@@ -12,11 +12,12 @@ No game executable modifications are required. The toolkit does not distribute t
 - F8 mouse capture toggle with automatic capture retries and debouncing on X11.
 - Automatic game process and window detection from `Re-Fragment.exe` (via `WM_CLASS`, `_NET_WM_PID`, and Wine/Proton prefix `/proc` matching, surviving version/title changes across patches).
 - Automatic mouse release and input lockdown when the game loses focus or exits on both X11 and Wayland.
-- Native Wayland support through a separately authorized, focus-locked evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Native Wayland support through a separately authorized, focus-locked evdev/uinput worker, with automatic installation prompting when `wayland-worker.sh` is present alongside `refragmented-linux.py`, clean `--reinstall` / `--reinstall-passwordless` (`--reinstall-worker`) support, and device reconnection and capture release if the last keyboard or captured mouse is lost.
 - Optional opt-in scoped passwordless worker authorization (`--install-passwordless`) with interactive security confirmation, defaulting to standard password-prompted `sudo` (`--install`).
 - Automatic helper shutdown when the Wine or Proton prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
 - Automatic detection of **Wine**, **Valve Proton**, and **Proton-GE** (`GE-Proton`), with an interactive `1, 2, 3...` menu when multiple prefixes, runners, or Proton builds are detected.
+- Automatic save prompt whenever `~/.config/refragmented-linux/config.json` does not exist yet (plus `--save-defaults`), storing your preferred runner, prefix, Proton build, and input options for unattended future launches.
 - Installation validation, symbolic link detection, and guided setup commands.
 - Backend-specific dependency checks for Wine/Proton, Python Xlib/XTEST or Python evdev.
 
@@ -47,17 +48,37 @@ sudo apt install python3 python3-evdev python3-xlib sudo
 
 On other distributions, install the equivalent system packages. The installer targets Linux systems with udev, an `input` group for physical input devices, and standard `sudo`, `useradd`, `runuser`, `pgrep` and `modprobe` utilities. Install the system package rather than a user-local Python package for the worker.
 
-Download or extract the toolkit, review the script code, then run from its directory:
+#### Automatic or manual worker installation
+
+If you launch `refragmented-linux.py` on Wayland (or with `--backend evdev`) before installing the worker, it automatically detects `wayland-worker.sh` in the same directory or current working directory and prompts you to install it via `sudo` (`--install` or `--install-passwordless`) before continuing.
+
+You can also review the script code and install it manually beforehand from its directory:
 
 ```bash
 sudo sh wayland-worker.sh --install
 ```
 
-The default `--install` creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does **not** install a sudoers rule or grant your desktop user any new group membership, so `sudo` will prompt for your password at each launch. Re-run `sudo sh wayland-worker.sh --install` after updating the script; stop any running worker first.
+The default `--install` creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does **not** install a sudoers rule or grant your desktop user any new group membership, so `sudo` will prompt for your password at each launch.
+
+#### Updating or reinstalling the worker (`--reinstall` / `--reinstall-worker`)
+
+Stop any running worker first, then run a clean reinstall either via the companion script:
+
+```bash
+python3 refragmented-linux.py --reinstall-worker
+```
+
+or directly from the worker helper's directory:
+
+```bash
+sudo sh wayland-worker.sh --reinstall
+```
+
+`--reinstall` (and `--reinstall-worker`) removes the existing worker script, udev/module rules, and `refragmented-input` service account, then runs a fresh `--install` (automatically preserving passwordless mode if `/etc/sudoers.d/refragmented-worker` was already configured). Use `sudo sh wayland-worker.sh --reinstall-passwordless` to perform a clean reinstall and enable or re-confirm the scoped passwordless `sudoers` rule.
 
 #### Optional: Scoped passwordless launch (`--install-passwordless`)
 
-If you prefer not to type your password every time you launch the game on Wayland, you can opt into a narrowly scoped `sudoers` rule (`/etc/sudoers.d/refragmented-worker`):
+If you prefer not to type your password every time you launch the game on Wayland, you can opt into a narrowly scoped `sudoers` rule (`/etc/sudoers.d/refragmented-worker`)—either when prompted during first launch or by running:
 
 ```bash
 sudo sh wayland-worker.sh --install-passwordless
@@ -114,7 +135,7 @@ Wayland capture automatically ungrabs the mouse and disables custom controls whe
 
 ## Quick start
 
-For X11, download `refragmented-linux.py`; for Wayland, install the worker as described above first. Run the companion from a terminal:
+Download `refragmented-linux.py` (and keep `wayland-worker.sh` in the same folder if using Wayland). Run the companion from a terminal:
 
 ```bash
 python3 refragmented-linux.py
@@ -127,7 +148,26 @@ chmod +x refragmented-linux.py
 ./refragmented-linux.py
 ```
 
-The script automatically detects whether you have Wine, Proton, or Proton-GE installed (and presents a `1, 2, 3...` prompt if multiple options are found), validates your installation, and starts the launcher. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse. Press **F9** while focused in-game to toggle whether `I` and `K` are controlled by vertical mouse movement or the mouse scroll wheel.
+On Wayland, if the input worker is not installed yet, the script will offer to run `wayland-worker.sh` via `sudo` automatically. Next, it detects whether you have Wine, Proton, or Proton-GE installed (presenting a `1, 2, 3...` prompt if multiple options are found), offers to save your resolved configuration if `~/.config/refragmented-linux/config.json` does not exist yet, validates your installation, and starts the launcher. Once the game opens, focus the game window and press **F8** to enable mouse look. Press F8 again to release the mouse. Press **F9** while focused in-game to toggle whether `I` and `K` are controlled by vertical mouse movement or the mouse scroll wheel.
+
+### Saving defaults for unattended launches
+
+Whenever `~/.config/refragmented-linux/config.json` does not exist yet (and `--non-interactive` is not passed), `refragmented-linux.py` displays your resolved runner and prefix and automatically prompts **`Save this configuration as your default for future launches? [Y/n]:`**. Answering `Y` (or pressing Enter) writes `~/.config/refragmented-linux/config.json`.
+
+You can also pass `--save-defaults` explicitly at any time to save or overwrite your default configuration:
+
+```bash
+# Save Wine as your default runner and launch
+python3 refragmented-linux.py --runner wine --save-defaults
+
+# Or save a specific Proton-GE build and prefix without launching yet
+python3 refragmented-linux.py --runner proton \
+    --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" \
+    --wine-prefix "$HOME/.proton-refragmented" \
+    --save-defaults --check-only
+```
+
+Once `~/.config/refragmented-linux/config.json` exists, subsequent runs (`python3 refragmented-linux.py`) automatically load and reuse your saved runner, prefix, Proton build, backend, and sensitivity/scroll preferences without prompting again. Explicit command-line flags always override saved defaults for that session. Use `--show-defaults` to inspect the saved config or `--clear-defaults` to reset it (which will trigger the save prompt again on the next interactive run).
 
 ## First-time runner setup (Wine, Proton, or Proton-GE)
 
@@ -182,28 +222,24 @@ Proton stores its Wine prefix inside a `pfx/` subdirectory of the `STEAM_COMPAT_
 1. **Install Proton or Proton-GE:**
    - **Official Valve Proton:** Install any Proton version through Steam (stored under `~/.local/share/Steam/steamapps/common/Proton *`).
    - **Proton-GE (`GE-Proton`):** Extract a release archive (via ProtonUp-Qt or manually) into `~/.local/share/Steam/compatibilitytools.d/` (e.g., `~/.local/share/Steam/compatibilitytools.d/GE-Proton9-27`).
-   - When multiple Proton or Proton-GE builds are installed, `refragmented-linux.py` lists them in a `1, 2, 3...` interactive selection menu (sorted with newest **Proton-GE** builds first).
-2. **Initialize the Proton prefix and copy the game:**
+   - When multiple Proton or Proton-GE builds are installed, `refragmented-linux.py` lists them in a `1, 2, 3...` interactive selection menu (sorted with newest **Proton-GE** builds first) and asks whether to save your choice as the default if no config exists yet.
+2. **Copy the game into the Proton prefix:**
    Assuming your extracted game files are in `~/Downloads/Re-Fragmented`:
 
    ```bash
-   export STEAM_COMPAT_DATA_PATH="$HOME/.proton-refragmented"
-   export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
-   mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented"
+   mkdir -p "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented"
    cp -rL "$HOME/Downloads/Re-Fragmented/." \
-       "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented/"
-   cd "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/Games/Re-Fragmented"
-   "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27/proton" run "Re-Fragment Launcher.exe"
+       "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented/"
    ```
 
-3. **Launch with the helper:**
-   Once the launcher opens and initializes the prefix, close it and launch through `refragmented-linux.py`:
+3. **Launch directly with the helper:**
+   `refragmented-linux.py` automatically creates the required prefix directories and initializes Proton on first launch:
 
    ```bash
-   # Auto-detect Wine/Proton and prompt if multiple options exist
+   # Auto-detect Wine/Proton, prompt if multiple options exist, and offer to save defaults
    python3 refragmented-linux.py
 
-   # Or target a specific Proton prefix / build directly
+   # Or target a specific Proton prefix / build directly (add --save-defaults to remember it)
    python3 refragmented-linux.py \
        --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" \
        --wine-prefix "$HOME/.proton-refragmented"
@@ -234,27 +270,36 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `--sensitivity FLOAT` | Positive mouse sensitivity multiplier | `1.0` |
-| `--invert-y` | Reverse vertical camera / scroll direction | Off |
-| `--scroll-zoom` | Start with `I`/`K` keys detached from vertical mouse movement and mapped to the scroll wheel instead (toggleable in-game with `F9`) | Off |
-| `--scroll-step FLOAT` | Positive multiplier for scroll wheel `I`/`K` key hold duration | `1.0` |
-| `--runner {auto,wine,proton}` | Select compatibility runner (`auto` detects available runners and prompts `1, 2, 3...` if multiple exist) | `auto` |
-| `--proton-path PATH` | Path to a Proton or Proton-GE directory containing the `proton` executable | Auto-detected / prompted |
-| `--steam-path PATH` | Override Steam installation path used for `STEAM_COMPAT_CLIENT_INSTALL_PATH` | Auto-detected |
-| `--wine-prefix PATH` | Select a Wine prefix or Proton `compatdata` directory | Auto-detected / prompted |
+| `--sensitivity FLOAT` | Positive mouse sensitivity multiplier | Saved default or `1.0` |
+| `--invert-y` / `--no-invert-y` | Reverse vertical camera / scroll direction (or override a saved `--invert-y` default) | Saved default or Off |
+| `--scroll-zoom` / `--no-scroll-zoom` | Start with `I`/`K` keys detached from vertical mouse movement and mapped to the scroll wheel instead (toggleable in-game with `F9`; `--no-scroll-zoom` overrides a saved default) | Saved default or Off |
+| `--scroll-step FLOAT` | Positive multiplier for scroll wheel `I`/`K` key hold duration | Saved default or `1.0` |
+| `--runner {auto,wine,proton}` | Select compatibility runner (`auto` detects available runners and prompts `1, 2, 3...` if multiple exist) | Saved default or `auto` |
+| `--proton-path PATH` | Path to a Proton or Proton-GE directory containing the `proton` executable | Saved default or auto-detected / prompted |
+| `--steam-path PATH` | Override Steam installation path used for `STEAM_COMPAT_CLIENT_INSTALL_PATH` | Saved default or auto-detected |
+| `--wine-prefix PATH` | Select a Wine prefix or Proton `compatdata` directory | Saved default or auto-detected / prompted |
+| `--save-defaults` | Save the resolved runner, prefix, Proton build, backend, and control options to `~/.config/refragmented-linux/config.json` (also offered automatically whenever `config.json` does not exist yet) | Off |
+| `--show-defaults` | Display currently saved defaults in `~/.config/refragmented-linux/config.json` and exit | Off |
+| `--clear-defaults` | Delete `~/.config/refragmented-linux/config.json` and exit | Off |
+| `--reinstall-worker` | Reinstall the isolated Wayland input worker via `wayland-worker.sh --reinstall` and exit | Off |
 | `--non-interactive` | Automatically choose option #1 without prompting when multiple runners, prefixes, or Proton builds are found | Off |
-| `--install-dir PATH` | Override installation directory (inside `drive_c`, or `pfx/drive_c` for Proton) | `drive_c/Games/Re-Fragmented` within the prefix |
+| `--install-dir PATH` | Override installation directory (inside `drive_c`, or `pfx/drive_c` for Proton) | Saved default or `drive_c/Games/Re-Fragmented` within the prefix |
 | `--no-launch` | Run only the input helper; skips installation validation unless combined with `--check-only` | Off |
 | `--check-only` | Validate installation and Wine/Proton availability without opening an input backend or launching | Off |
-| `--title TEXT` | Optional case-insensitive window title substring override (auto-detected from `Re-Fragment.exe` PID and `WM_CLASS` by default) | `None` |
+| `--title TEXT` | Optional case-insensitive window title substring override (auto-detected from `Re-Fragment.exe` PID and `WM_CLASS` by default) | Saved default or `None` |
 | `--help` | Display available arguments | — |
 | `--no-auto-exit` | Keep running after the Wine or Proton prefix exits | Off |
-| `--backend {auto,x11,evdev}` | Automatically detect the session or force a specific input backend | `auto` |
+| `--backend {auto,x11,evdev}` | Automatically detect the session or force a specific input backend | Saved default or `auto` |
 
 Examples:
 
 ```bash
 python3 refragmented-linux.py
+python3 refragmented-linux.py --runner wine --save-defaults
+python3 refragmented-linux.py --runner proton --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" --save-defaults --check-only
+python3 refragmented-linux.py --show-defaults
+python3 refragmented-linux.py --clear-defaults
+python3 refragmented-linux.py --reinstall-worker
 python3 refragmented-linux.py --non-interactive
 python3 refragmented-linux.py --sensitivity 1.5
 python3 refragmented-linux.py --invert-y
@@ -265,7 +310,6 @@ python3 refragmented-linux.py --backend evdev
 python3 refragmented-linux.py --backend x11 --no-auto-exit
 python3 refragmented-linux.py --wine-prefix "$HOME/.wine-custom"
 python3 refragmented-linux.py --runner proton --wine-prefix "$HOME/.proton-refragmented"
-python3 refragmented-linux.py --proton-path "$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton9-27" --wine-prefix "$HOME/.proton-refragmented"
 ```
 
 ## Troubleshooting

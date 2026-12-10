@@ -21,6 +21,12 @@ Options:
   --install-passwordless  Same as --install, plus prompt to configure a scoped
                           sudoers rule ($sudoers_file) allowing the invoking
                           user to launch only this worker without a password.
+  --reinstall             Uninstall the existing worker/rules/account and run a
+                          clean --install (preserves passwordless sudoers rule
+                          if already configured, unless --install is run).
+  --reinstall-passwordless
+                          Uninstall the existing worker/rules/account and run a
+                          clean --install-passwordless.
   --uninstall             Remove the input worker script, udev/module rules,
                           optional scoped sudoers rule, and '$account' user/group.
   -h, --help              Show this help message and exit.
@@ -401,6 +407,27 @@ do_uninstall() {
     echo 'Wayland worker removed. Existing unrelated input permissions were not modified.'
 }
 
+do_reinstall() {
+    reinstall_flag="$1"
+    require_root "$reinstall_flag"
+
+    had_passwordless=0
+    if [ -f "$sudoers_file" ]; then
+        had_passwordless=1
+    fi
+
+    echo 'Uninstalling existing Wayland worker components...'
+    do_uninstall
+
+    if [ "$reinstall_flag" = '--reinstall-passwordless' ] || [ "$had_passwordless" -eq 1 ]; then
+        echo 'Reinstalling Wayland worker with passwordless sudoers setup...'
+        do_install '--install-passwordless'
+    else
+        echo 'Reinstalling Wayland worker...'
+        do_install '--install'
+    fi
+}
+
 case "${1:-}" in
     '')
         show_help
@@ -420,6 +447,13 @@ case "${1:-}" in
             exit 1
         fi
         do_install "$1"
+        ;;
+    --reinstall|--reinstall-passwordless)
+        if [ "$#" -gt 1 ]; then
+            echo "Unexpected argument: $2" >&2
+            exit 1
+        fi
+        do_reinstall "$1"
         ;;
     --uninstall)
         if [ "$#" -gt 1 ]; then

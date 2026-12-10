@@ -1,33 +1,120 @@
 #!/usr/bin/env python3
 """X11 and Wayland (evdev) mouse-to-key camera helper for Re-Fragmented under Wine, Proton, or Proton-GE."""
-import argparse, time, sys, os, subprocess, shutil, shlex, threading
+import argparse, json, time, sys, os, subprocess, shutil, shlex, threading
 from pathlib import Path
 
+CONFIG_PATH = Path.home() / '.config/refragmented-linux/config.json'
+
+
+def load_saved_defaults():
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f'Warning: unable to read {CONFIG_PATH}: {exc}', file=sys.stderr, flush=True)
+        return {}
+
+
+def save_defaults(data):
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+
+
+def find_wayland_helper_script():
+    """Locate wayland-worker.sh (or worker-helper.sh) beside this script or in cwd."""
+    script_dir = Path(__file__).resolve().parent
+    for directory in (script_dir, Path.cwd()):
+        for name in ('wayland-worker.sh', 'worker-helper.sh', 'wayland-worker', 'worker-helper'):
+            cand = directory / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+config_exists = CONFIG_PATH.is_file()
+saved = load_saved_defaults()
+
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--sensitivity', type=float, default=1.0)
-p.add_argument('--invert-y', action='store_true')
-p.add_argument('--scroll-zoom', action='store_true', help='Map I/K keys to the mouse scroll wheel instead of vertical mouse movement (also toggleable in-game with F9)')
-p.add_argument('--scroll-step', type=float, default=1.0, help='Multiplier for scroll wheel I/K key hold duration (default: 1.0)')
-p.add_argument('--title', default=None, help='Optional window title substring override (auto-detected from Re-Fragment.exe by default)')
-p.add_argument('--wine-prefix', type=Path, default=None,
+p.add_argument('--sensitivity', type=float, default=saved.get('sensitivity', 1.0))
+p.add_argument('--invert-y', action='store_true', default=bool(saved.get('invert_y', False)))
+p.add_argument('--no-invert-y', action='store_false', dest='invert_y',
+               help='Override a saved --invert-y default')
+p.add_argument('--scroll-zoom', action='store_true', default=bool(saved.get('scroll_zoom', False)),
+               help='Map I/K keys to the mouse scroll wheel instead of vertical mouse movement (also toggleable in-game with F9)')
+p.add_argument('--no-scroll-zoom', action='store_false', dest='scroll_zoom',
+               help='Override a saved --scroll-zoom default')
+p.add_argument('--scroll-step', type=float, default=saved.get('scroll_step', 1.0),
+               help='Multiplier for scroll wheel I/K key hold duration (default: 1.0)')
+p.add_argument('--title', default=saved.get('title', None),
+               help='Optional window title substring override (auto-detected from Re-Fragment.exe by default)')
+p.add_argument('--wine-prefix', type=Path,
+               default=Path(saved['wine_prefix']) if saved.get('wine_prefix') else None,
                help='Wine prefix or Proton compatdata directory (auto-detected if omitted)')
-p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
-p.add_argument('--runner', choices=('auto', 'wine', 'proton'), default='auto',
-               help='Compatibility runner to use (default: auto-detect and prompt if multiple exist)')
-p.add_argument('--proton-path', type=Path, default=None,
+p.add_argument('--install-dir', type=Path,
+               default=Path(saved['install_dir']) if saved.get('install_dir') else None,
+               help='Override the game installation directory')
+p.add_argument('--runner', choices=('auto', 'wine', 'proton'),
+               default=saved.get('runner', 'auto'),
+               help='Compatibility runner to use (default: saved default or auto-detect)')
+p.add_argument('--proton-path', type=Path,
+               default=Path(saved['proton_path']) if saved.get('proton_path') else None,
                help='Path to Proton or Proton-GE directory containing the "proton" script')
-p.add_argument('--steam-path', type=Path, default=None,
+p.add_argument('--steam-path', type=Path,
+               default=Path(saved['steam_path']) if saved.get('steam_path') else None,
                help='Path to Steam installation directory for STEAM_COMPAT_CLIENT_INSTALL_PATH (auto-detected by default)')
+p.add_argument('--backend', choices=('auto', 'x11', 'evdev'),
+               default=saved.get('backend', 'auto'),
+               help='Input backend to use (default: saved default or auto-detect graphical session)')
 p.add_argument('--non-interactive', action='store_true',
                help='Automatically pick the first detected runner/prefix without prompting when multiple are found')
-p.add_argument('--backend', choices=('auto', 'x11', 'evdev'), default='auto',
-               help='Input backend to use (default: auto-detect graphical session)')
+p.add_argument('--save-defaults', action='store_true',
+               help=f'Save the resolved runner/prefix/options as defaults in {CONFIG_PATH} for unattended launches')
+p.add_argument('--clear-defaults', action='store_true',
+               help=f'Remove saved defaults from {CONFIG_PATH} and exit')
+p.add_argument('--show-defaults', action='store_true',
+               help=f'Display currently saved defaults in {CONFIG_PATH} and exit')
+p.add_argument('--reinstall-worker', action='store_true',
+               help='Reinstall the isolated Wayland input worker via wayland-worker.sh --reinstall and exit')
 p.add_argument('--no-launch', action='store_true', help='Only run the mouse helper')
 p.add_argument('--check-only', action='store_true', help='Check installation without launching or opening display/input')
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after the Wine/Proton prefix exits')
 a = p.parse_args()
-if a.sensitivity <= 0: p.error('sensitivity must be positive')
-if a.scroll_step <= 0: p.error('scroll-step must be positive')
+
+if a.reinstall_worker:
+    if os.geteuid() == 0:
+        p.error('Run the companion as your normal desktop user, not root (it will invoke sudo automatically).')
+    sudo = shutil.which('sudo')
+    if not sudo:
+        p.error('sudo is required to reinstall the Wayland input worker.')
+    helper = find_wayland_helper_script()
+    if helper is None:
+        p.error('wayland-worker.sh was not found beside refragmented-linux.py or in the current directory.')
+    print(f'Invoking {helper.name} --reinstall via sudo...', flush=True)
+    res = subprocess.run([sudo, '/bin/sh', str(helper), '--reinstall'])
+    sys.exit(res.returncode)
+
+if a.clear_defaults:
+    if CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
+        print(f'Cleared saved defaults ({CONFIG_PATH}).')
+    else:
+        print('No saved defaults file found.')
+    sys.exit(0)
+
+if a.show_defaults:
+    if saved:
+        print(f'Saved defaults ({CONFIG_PATH}):')
+        print(json.dumps(saved, indent=2))
+    else:
+        print(f'No saved defaults configured ({CONFIG_PATH}).')
+    sys.exit(0)
+
+if a.sensitivity <= 0:
+    p.error('sensitivity must be positive')
+if a.scroll_step <= 0:
+    p.error('scroll-step must be positive')
 
 
 def find_steam_root():
@@ -238,6 +325,54 @@ def resolve_runner_and_paths():
 runner, compat_data_path, wine_prefix_dir, drive_c, install, proton_dir, steam_root = resolve_runner_and_paths()
 executable = install / 'Re-Fragment Launcher.exe'
 
+if config_exists and not a.save_defaults:
+    print(f'Using saved configuration from {CONFIG_PATH} (pass --clear-defaults to reset).', flush=True)
+
+
+def build_defaults_dict():
+    new_defaults = {
+        'runner': runner,
+        'wine_prefix': str(compat_data_path),
+        'backend': a.backend,
+        'sensitivity': a.sensitivity,
+        'invert_y': a.invert_y,
+        'scroll_zoom': a.scroll_zoom,
+        'scroll_step': a.scroll_step,
+    }
+    if runner == 'proton' and proton_dir is not None:
+        new_defaults['proton_path'] = str(proton_dir)
+    if a.steam_path is not None:
+        new_defaults['steam_path'] = str(steam_root)
+    if a.install_dir is not None:
+        new_defaults['install_dir'] = str(install)
+    if a.title is not None:
+        new_defaults['title'] = a.title
+    return new_defaults
+
+
+should_save = a.save_defaults
+if not should_save and not config_exists and not a.non_interactive and sys.stdin.isatty():
+    print(f'\nNo saved configuration found at {CONFIG_PATH}.', flush=True)
+    print(f'  Runner: {runner}' + (f' ({proton_dir.name})' if runner == 'proton' and proton_dir else ''), flush=True)
+    print(f'  Prefix: {compat_data_path}', flush=True)
+    while True:
+        try:
+            ans = input('Save this configuration as your default for future launches? [Y/n]: ').strip().lower()
+        except EOFError:
+            ans = 'n'
+        if ans in ('', 'y', 'yes'):
+            should_save = True
+            break
+        if ans in ('n', 'no'):
+            break
+        print('Invalid response. Enter Y or N.', flush=True)
+
+if should_save:
+    new_defaults = build_defaults_dict()
+    save_defaults(new_defaults)
+    print(f'Saved default configuration to {CONFIG_PATH}:', flush=True)
+    print(json.dumps(new_defaults, indent=2), flush=True)
+
 
 def get_wineserver_bin():
     if runner == 'proton' and proton_dir is not None:
@@ -257,9 +392,6 @@ def setup_help():
                    (x / executable.name).is_file()), None)
     print('\nSetup instructions (run in a terminal):')
     if runner == 'proton':
-        p_bin = q(str((proton_dir / 'proton') if proton_dir else Path('/path/to/GE-Proton/proton')))
-        print(f'export STEAM_COMPAT_DATA_PATH={q(str(compat_data_path))}')
-        print(f'export STEAM_COMPAT_CLIENT_INSTALL_PATH={q(str(steam_root))}')
         print(f'mkdir -p {q(str(install))}')
         if source is not None:
             print(f'cp -rL {q(str(source) + "/.")} {q(str(install) + "/")}')
@@ -267,9 +399,8 @@ def setup_help():
             print('# Change this path to the folder containing Re-Fragment Launcher.exe:')
             print('SOURCE="$HOME/Downloads/Re-Fragmented"')
             print(f'cp -rL "$SOURCE/." {q(str(install) + "/")}')
-        print('# Initialize the Proton prefix and launch once:')
-        print(f'cd {q(str(install))}')
-        print(f'{p_bin} run "Re-Fragment Launcher.exe"')
+        print('# Then launch directly with this script (Proton initializes automatically):')
+        print(f'python3 {q(Path(__file__).name)}')
     else:
         print(f'export WINEPREFIX={q(str(wine_prefix_dir))}')
         print(f'mkdir -p {q(str(install))}')
@@ -283,7 +414,7 @@ def setup_help():
         print('# Retain your working launcher configuration when copying the game.')
         print(f'cd {q(str(install))}')
         print('wine "Re-Fragment Launcher.exe"')
-    print('# Once the launcher works, close it and rerun this script.')
+        print('# Once the launcher works, close it and rerun this script.')
     print('The copy command dereferences symlinks; it does not delete the original.\n'
           'If the destination is itself linked, choose a real directory inside drive_c first.')
 
@@ -370,6 +501,9 @@ def start_launcher():
         if proton_dir is None or not (proton_dir / 'proton').is_file():
             p.error('Proton / Proton-GE not found. Pass --proton-path /path/to/Proton-or-GE-Proton.')
         compat_data_path.mkdir(parents=True, exist_ok=True)
+        # Ensure Windows system directories exist before Proton copies runtime DLLs
+        (wine_prefix_dir / 'drive_c/windows/system32').mkdir(parents=True, exist_ok=True)
+        (wine_prefix_dir / 'drive_c/windows/syswow64').mkdir(parents=True, exist_ok=True)
         env['STEAM_COMPAT_DATA_PATH'] = str(compat_data_path)
         env['STEAM_COMPAT_CLIENT_INSTALL_PATH'] = str(steam_root)
         env.setdefault('SteamAppId', '0')
@@ -499,6 +633,46 @@ def is_game_focused_wayland(x11_disp, game_pids):
         except Exception:
             pass
     return False
+
+
+def ensure_wayland_worker_installed(sudo):
+    """Check if the Wayland input worker is installed; if missing, offer to invoke the installer helper."""
+    worker_path = Path('/usr/local/libexec/refragmented/input-worker.py')
+    if worker_path.is_file():
+        return
+
+    helper = find_wayland_helper_script()
+    if helper is None:
+        p.error('Wayland input worker not installed and wayland-worker.sh was not found nearby. Run: sudo sh wayland-worker.sh --install')
+
+    if a.non_interactive or not sys.stdin.isatty():
+        p.error(f'Wayland input worker not installed. Run: sudo sh {shlex.quote(str(helper))} --install')
+
+    print('\nWayland input worker is not installed (/usr/local/libexec/refragmented/input-worker.py).', flush=True)
+    print(f'Found installer helper: {helper}', flush=True)
+    print('  1) Install Wayland worker now (password required at each launch)', flush=True)
+    print('  2) Install Wayland worker with scoped passwordless sudoers rule (interactive prompt)', flush=True)
+    print('  3) Cancel and exit', flush=True)
+
+    while True:
+        try:
+            raw = input('Select an option [1-3] (default: 1): ').strip()
+        except EOFError:
+            raw = '3'
+        if raw in ('', '1'):
+            install_flag = '--install'
+            break
+        if raw == '2':
+            install_flag = '--install-passwordless'
+            break
+        if raw == '3':
+            sys.exit(1)
+        print('Invalid selection. Enter 1, 2, or 3.', flush=True)
+
+    print(f'Invoking {helper.name} {install_flag} via sudo...', flush=True)
+    res = subprocess.run([sudo, '/bin/sh', str(helper), install_flag])
+    if res.returncode != 0 or not worker_path.is_file():
+        p.error(f'Wayland worker installation failed (exit code {res.returncode}).')
 
 
 def run_x11():
@@ -645,12 +819,11 @@ def run_x11():
 def run_evdev():
     if os.geteuid() == 0:
         p.error('Run the companion as your normal desktop user, not root.')
-    worker_path = Path('/usr/local/libexec/refragmented/input-worker.py')
-    if not worker_path.is_file():
-        p.error('Wayland input worker not installed. Run: sudo sh wayland-worker.sh --install')
     sudo = shutil.which('sudo')
     if not sudo:
-        p.error('sudo is required to authorize the Wayland input worker.')
+        p.error('sudo is required to authorize and install the Wayland input worker.')
+    ensure_wayland_worker_installed(sudo)
+    worker_path = Path('/usr/local/libexec/refragmented/input-worker.py')
     x11_disp = None
     if os.environ.get('DISPLAY'):
         try:
