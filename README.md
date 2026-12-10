@@ -9,8 +9,9 @@ No game executable modifications are required. The toolkit does not distribute t
 - Mouse-controlled camera using the game's existing camera key bindings.
 - Left, right, and middle mouse button mappings, plus Tab and Space aliases.
 - F8 mouse capture toggle with automatic capture retries and debouncing on X11.
-- Automatic mouse release when the game loses focus on X11.
-- Native Wayland support through a separately authorized evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Automatic game process and window detection from `Re-Fragment.exe` (via `WM_CLASS`, `_NET_WM_PID`, and Wine prefix `/proc` matching, surviving version/title changes across patches).
+- Automatic mouse release and input lockdown when the game loses focus or exits on both X11 and Wayland.
+- Native Wayland support through a separately authorized, focus-locked evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
 - Automatic helper shutdown when the Wine prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
@@ -36,21 +37,21 @@ The X11 backend requires XTEST but no raw input device permissions. On other dis
 
 ### Wayland setup
 
-On Ubuntu or Debian (system Python is required for the installed worker):
+On Ubuntu, Debian, or Pop!_OS (system Python is required for the installed worker, and `python3-xlib` is required so the companion can verify XWayland game window focus):
 
 ```bash
-sudo apt install python3 python3-evdev sudo
+sudo apt install python3 python3-evdev python3-xlib sudo
 ```
 
 On other distributions, install the equivalent system packages. The installer targets Linux systems with udev, an `input` group for physical input devices, and standard `sudo`, `useradd`, `runuser`, `pgrep` and `modprobe` utilities. Install the system package rather than a user-local Python package for the worker.
 
-Download or clone the complete repository, review the installer and worker code, then run from its directory:
+Download or extract the toolkit, review the script code, then run from its directory:
 
 ```bash
-sudo sh install-wayland.sh
+sudo sh wayland-worker.sh --install
 ```
 
-The installer creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does not install a sudoers rule or grant your desktop user any new group membership. Re-run the installer after updating the worker; stop any running worker first.
+The installer creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does not install a sudoers rule or grant your desktop user any new group membership. Re-run `sudo sh wayland-worker.sh --install` after updating the script; stop any running worker first.
 
 Launch normally from a terminal in your graphical session:
 
@@ -60,7 +61,7 @@ python3 refragmented-linux.py --backend evdev
 
 The companion invokes the protected worker as the dedicated account using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. With ordinary password-based sudo policy, this prompts for a password at each launch. Your account must already be authorized by the administrator to run this command as the service account. No passwordless rule is installed or recommended. The worker never runs as root, launches Wine, or accepts arbitrary input-injection commands. Wine starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
 
-**Security and limitations:** The worker still reads raw input devices and can create synthetic input while authorized; this is not compositor-level isolation. Only install trusted releases, and only authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion or Wine as root.
+**Security and limitations:** The Wayland worker is fail-closed and locked to the game: the companion verifies that `Re-Fragment.exe` is running in the target Wine prefix and that the game window (`re-fragment.exe`) is actively focused before allowing mouse capture or virtual key injection. If the game loses focus or exits, the worker immediately releases the mouse and all virtual keys. However, while authorized, the worker still has raw device permissions; only install trusted releases and authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion or Wine as root.
 
 #### Migrating from older Wayland instructions
 
@@ -92,12 +93,12 @@ Install or reinstall the new worker after removing old rules. Fully log out of a
 Stop the companion and run:
 
 ```bash
-sudo sh uninstall-wayland.sh
+sudo sh wayland-worker.sh --uninstall
 ```
 
 This removes the dedicated account, installed worker, and the project's new udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
 
-Wayland capture operates globally, not just in the game. Press F8 to release the mouse and disable custom controls before switching applications. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
+Wayland capture automatically ungrabs the mouse and disables custom controls whenever the game window loses focus, closes, or is not running. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
 ## Quick start
 
@@ -164,7 +165,7 @@ Adjust the prefix if you use a custom one. This is a launcher runtime workaround
 | Space | Cross (Z) |
 | F8 | Toggle mouse capture |
 
-On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled; F8 releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
+On X11, Tab and Space aliases also work when mouse capture is disabled, provided the game is focused. On evdev, all custom mappings are active only while capture is enabled and the game window is focused; F8 or switching away from the game releases the mouse and disables them. Normal keyboard and game controller inputs remain available. The helper translates mouse motion into I/J/K/L camera inputs rather than implementing native analog mouse aiming.
 
 Press Ctrl+C in the helper's terminal to stop it and release captured input. This does not intentionally close the game. By default, the helper waits for the launcher process and then for the selected Wine prefix to exit, including any other Wine programs running in that prefix. Use `--no-auto-exit` to keep the helper running. With `--no-launch`, automatic exit monitoring is disabled.
 
@@ -178,7 +179,7 @@ Press Ctrl+C in the helper's terminal to stop it and release captured input. Thi
 | `--install-dir PATH` | Override installation directory (inside prefix `drive_c`) | `drive_c/Games/Re-Fragmented` within the prefix |
 | `--no-launch` | Run only the input helper; skips installation validation unless combined with `--check-only` | Off |
 | `--check-only` | Validate installation and Wine availability without opening an input backend or launching | Off |
-| `--title TEXT` | Case-insensitive game window title substring (X11 only) | `re-fragment` |
+| `--title TEXT` | Optional case-insensitive window title substring override (auto-detected from `Re-Fragment.exe` PID and `WM_CLASS` by default) | `None` |
 | `--help` | Display available arguments | — |
 | `--no-auto-exit` | Keep running after the Wine prefix exits | Off |
 | `--backend {auto,x11,evdev}` | Automatically detect the session or force a specific input backend | `auto` |
@@ -213,9 +214,9 @@ This COM message may be secondary to another launcher error. Check the launcher 
 
 Make sure the actual game window is focused, not the launcher. Press and release F8.
 
-On X11, the helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. Check whether another application holds the pointer. If the game title differs, use `--title` with the appropriate substring.
+On X11, the helper waits for a stable release and retries temporary pointer-grab failures for up to three seconds. Check whether another application holds the pointer. The helper automatically detects the window via `Re-Fragment.exe` PID and `WM_CLASS`; if automatic detection fails, use `--title` with a window title substring.
 
-On evdev, check the terminal for capture errors and verify mouse, keyboard and uinput permissions. The helper requires a separate F8-capable keyboard event device and a relative mouse. If the last keyboard or captured mouse disconnects, capture is released; reconnect the devices and press F8 again. A newly connected mouse whose grab fails will not generate custom input. Toggle capture off and on to retry a failed grab.
+On evdev, check the terminal for capture errors and verify mouse, keyboard and uinput permissions. Ensure `Re-Fragment.exe` is running in the configured Wine prefix and the game window (`re-fragment.exe`) is actively focused (the worker will refuse to capture if unfocused). Make sure `python3-xlib` is installed so the companion can read XWayland window focus. The helper requires a separate F8-capable keyboard event device and a relative mouse. If the last keyboard or captured mouse disconnects, capture is released; reconnect the devices and press F8 again. A newly connected mouse whose grab fails will not generate custom input. Toggle capture off and on to retry a failed grab.
 
 ### Cannot connect to X11 / XTEST unavailable
 
