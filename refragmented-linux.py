@@ -6,6 +6,8 @@ from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--sensitivity',type=float,default=1.0)
 p.add_argument('--invert-y',action='store_true')
+p.add_argument('--scroll-zoom',action='store_true',help='Map I/K keys to the mouse scroll wheel instead of vertical mouse movement (also toggleable in-game with F9)')
+p.add_argument('--scroll-step',type=float,default=1.0,help='Multiplier for scroll wheel I/K key hold duration (default: 1.0)')
 p.add_argument('--title',default=None,help='Optional window title substring override (auto-detected from Re-Fragment.exe by default)')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
 p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
@@ -16,6 +18,7 @@ p.add_argument('--check-only', action='store_true', help='Check installation wit
 p.add_argument('--no-auto-exit', action='store_true', help='Keep running after the Wine prefix exits')
 a=p.parse_args()
 if a.sensitivity <= 0: p.error('sensitivity must be positive')
+if a.scroll_step <= 0: p.error('scroll-step must be positive')
 
 prefix = a.wine_prefix.expanduser().absolute()
 install = (a.install_dir or prefix / 'drive_c/Games/Re-Fragmented').expanduser().absolute()
@@ -242,11 +245,13 @@ def run_x11():
     if session_type == 'wayland':
         print('Warning: Wayland detected with X11 backend. Mouse capture may require --backend evdev or an X11 session.', flush=True)
     root = d.screen().root
-    keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ['i', 'j', 'k', 'l', 'F8', 'Tab', 'space', 'm', 'z', 'x', 'f']}
+    keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ['i', 'j', 'k', 'l', 'F8', 'F9', 'Tab', 'space', 'm', 'z', 'x', 'f']}
     held = set(); enabled = False; buttons=0; rem = [0., 0.]
+    scroll_zoom = a.scroll_zoom
     retry_until = 0.; next_retry = 0.
     
     f8_armed = True; f8_released_at=None
+    f9_armed = True; f9_released_at=None
     game_pids = set(); last_pid_scan = 0.
     def key(k, on):
         if on == (k in held): return
@@ -266,7 +271,7 @@ def run_x11():
     def down(k,bitmap):
         n=keys[k]; return bool(bitmap[n//8] & (1<<(n%8)))
     launcher = start_launcher()
-    print('X11 backend active. Focus the game and press F8 to toggle mouse look. Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
+    print('X11 backend active. Focus the game and press F8 to toggle mouse look, F9 to toggle scroll wheel mode (I/K). Left click: Circle, right click: Cross, middle click: Square. Tab: Triangle, Space: Cross. Ctrl+C here exits.', flush=True)
     try:
         while True:
             if wine_exited.is_set():
@@ -274,7 +279,8 @@ def run_x11():
                 break
             if launcher is not None:
                 launcher.poll()
-            w=focused(); bitmap=d.query_keymap(); toggle=down('F8',bitmap)
+            w=focused(); bitmap=d.query_keymap()
+            toggle=down('F8',bitmap); toggle_scroll=down('F9',bitmap)
             now = time.monotonic()
             if toggle:
                 f8_released_at=None
@@ -284,6 +290,20 @@ def run_x11():
                 pressed = False
                 if f8_released_at is None: f8_released_at=now
                 if now-f8_released_at >= 0.25: f8_armed=True
+            if toggle_scroll:
+                f9_released_at=None
+                f9_pressed=f9_armed
+                f9_armed=False
+            else:
+                f9_pressed = False
+                if f9_released_at is None: f9_released_at=now
+                if now-f9_released_at >= 0.25: f9_armed=True
+            if w and f9_pressed:
+                scroll_zoom = not scroll_zoom
+                rem[1] = 0.
+                key('i', False)
+                key('k', False)
+                print(f'Scroll zoom (I/K on wheel): {scroll_zoom}', flush=True)
             if not w:
                 retry_until=0.
                 release()
@@ -322,6 +342,11 @@ def run_x11():
                 while d.pending_events():
                     event = d.next_event()
                     if event.type in (X.ButtonPress, X.ButtonRelease):
+                        if scroll_zoom and event.detail in (4, 5) and event.type == X.ButtonPress:
+                            step = 0.05 * a.scroll_step
+                            direction = -1 if (event.detail == 4) ^ a.invert_y else 1
+                            rem[1] = max(-0.12, min(0.12, rem[1] + direction * step))
+                            continue
                         binding = {1: 'x', 2: 'f', 3: 'z'}.get(event.detail)
                         if binding:
                             pressed = event.type == X.ButtonPress
@@ -331,7 +356,8 @@ def run_x11():
                 q=w.query_pointer(); dx=q.win_x-cx; dy=q.win_y-cy
                 if dx or dy: w.warp_pointer(cx,cy); d.sync()
                 rem[0]=max(-0.12,min(0.12,rem[0]+dx*a.sensitivity*.003))
-                rem[1]=max(-0.12,min(0.12,rem[1]+dy*a.sensitivity*.003*(-1 if a.invert_y else 1)))
+                if not scroll_zoom:
+                    rem[1]=max(-0.12,min(0.12,rem[1]+dy*a.sensitivity*.003*(-1 if a.invert_y else 1)))
                 for index, neg, pos in [(0, 'j', 'l'), (1, 'i', 'k')]:
                     v=rem[index]; key(neg,v<-.001); key(pos,v>.001)
                     rem[index]=max(0,v-.01) if v>0 else min(0,v+.01)
@@ -360,9 +386,12 @@ def run_evdev():
         p.error('Cannot verify game window focus on Wayland. Install python3-xlib (sudo apt install python3-xlib).')
     command = [sudo, '-k', '-u', 'refragmented-input', '-H', '--',
                '/usr/bin/python3', '-I', '-u', str(worker_path),
-               '--sensitivity', str(a.sensitivity)]
+               '--sensitivity', str(a.sensitivity),
+               '--scroll-step', str(a.scroll_step)]
     if a.invert_y:
         command.append('--invert-y')
+    if a.scroll_zoom:
+        command.append('--scroll-zoom')
     print('Authorizing the isolated Wayland input worker. Wine will run as your normal user.', flush=True)
     try:
         worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -395,7 +424,7 @@ def run_evdev():
         if not send_cmd(b'FOCUS:0\n'):
             p.error('Wayland input worker exited during startup.')
         launcher = start_launcher()
-        print('Wayland backend active. Focus the game and press F8 to toggle mouse look.', flush=True)
+        print('Wayland backend active. Focus the game and press F8 to toggle mouse look, F9 to toggle scroll wheel mode (I/K).', flush=True)
         last_proc_check = 0.0
         game_pids = set()
         last_focus = None
