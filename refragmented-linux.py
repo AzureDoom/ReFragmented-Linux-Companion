@@ -279,9 +279,12 @@ def run_x11():
                 break
             if launcher is not None:
                 launcher.poll()
+            now = time.monotonic()
+            if now - last_pid_scan >= 1.0:
+                game_pids = get_game_pids()
+                last_pid_scan = now
             w=focused(); bitmap=d.query_keymap()
             toggle=down('F8',bitmap); toggle_scroll=down('F9',bitmap)
-            now = time.monotonic()
             if toggle:
                 f8_released_at=None
                 pressed=f8_armed
@@ -384,15 +387,28 @@ def run_evdev():
             x11_disp = None
     if x11_disp is None:
         p.error('Cannot verify game window focus on Wayland. Install python3-xlib (sudo apt install python3-xlib).')
-    command = [sudo, '-k', '-u', 'refragmented-input', '-H', '--',
-               '/usr/bin/python3', '-I', '-u', str(worker_path),
-               '--sensitivity', str(a.sensitivity),
-               '--scroll-step', str(a.scroll_step)]
+
+    worker_args = ['/usr/bin/python3', '-I', '-u', str(worker_path),
+                   '--sensitivity', str(a.sensitivity),
+                   '--scroll-step', str(a.scroll_step)]
     if a.invert_y:
-        command.append('--invert-y')
+        worker_args.append('--invert-y')
     if a.scroll_zoom:
-        command.append('--scroll-zoom')
-    print('Authorizing the isolated Wayland input worker. Wine will run as your normal user.', flush=True)
+        worker_args.append('--scroll-zoom')
+
+    # Use non-interactive sudo (-n) if scoped passwordless sudoers rule is active;
+    # otherwise fall back to standard password-prompted sudo (-k).
+    can_run_passwordless = subprocess.run(
+        [sudo, '-n', '-l', '-u', 'refragmented-input', '--', *worker_args],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0
+
+    sudo_flag = '-n' if can_run_passwordless else '-k'
+    command = [sudo, sudo_flag, '-u', 'refragmented-input', '-H', '--', *worker_args]
+    if can_run_passwordless:
+        print('Starting the isolated Wayland input worker via scoped passwordless rule. Wine will run as your normal user.', flush=True)
+    else:
+        print('Authorizing the isolated Wayland input worker (password required). Wine will run as your normal user.', flush=True)
     try:
         worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     except OSError as exc:
