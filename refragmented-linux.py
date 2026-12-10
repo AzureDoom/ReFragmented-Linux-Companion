@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """X11 and Wayland (evdev) mouse-to-key camera helper for Re-Fragmented under Wine."""
-import argparse, time, sys, os, subprocess, shutil, shlex, threading, select
+import argparse, time, sys, os, subprocess, shutil, shlex, threading
 from pathlib import Path
 
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--sensitivity',type=float,default=1.0)
 p.add_argument('--invert-y',action='store_true')
-p.add_argument('--title',default='re-fragment')
+p.add_argument('--title',default=None,help='Optional window title substring override (auto-detected from Re-Fragment.exe by default)')
 p.add_argument('--wine-prefix', type=Path, default=Path.home() / '.wine-refragmented')
 p.add_argument('--install-dir', type=Path, help='Override the game installation directory')
 p.add_argument('--backend', choices=('auto', 'x11', 'evdev'), default='auto',
@@ -124,6 +124,107 @@ def start_launcher():
         threading.Thread(target=watch_wine, args=(env, proc), daemon=True).start()
     return proc
 
+def get_game_pids():
+    """Return PIDs of Re-Fragment.exe running inside the target Wine prefix."""
+    target_prefix = str(prefix.resolve())
+    target_cwd = str(install.resolve())
+    pids = set()
+    for entry in os.scandir('/proc'):
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = Path(entry.path, 'cmdline').read_bytes().decode(errors='replace')
+            if 're-fragment.exe' not in cmdline.lower():
+                continue
+            environ = Path(entry.path, 'environ').read_bytes().split(b'\0')
+            proc_prefix = next(
+                (item[11:].decode(errors='replace') for item in environ if item.startswith(b'WINEPREFIX=')),
+                None
+            )
+            if proc_prefix is not None:
+                if str(Path(proc_prefix).expanduser().resolve()) == target_prefix:
+                    pids.add(int(entry.name))
+                continue
+            try:
+                cwd = os.readlink(os.path.join(entry.path, 'cwd'))
+                if cwd == target_cwd or cwd.startswith(target_prefix + os.sep):
+                    pids.add(int(entry.name))
+                    continue
+            except OSError:
+                pass
+            fd_dir = os.path.join(entry.path, 'fd')
+            for fd_entry in os.scandir(fd_dir):
+                try:
+                    target = os.readlink(fd_entry.path)
+                    if target.startswith(target_prefix + os.sep):
+                        pids.add(int(entry.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return pids
+
+def get_window_title(x11_disp, win):
+    try:
+        name = win.get_wm_name()
+        if name:
+            return name.decode(errors='replace') if isinstance(name, bytes) else name
+    except Exception:
+        pass
+    try:
+        net_wm_name = x11_disp.intern_atom('_NET_WM_NAME')
+        utf8_string = x11_disp.intern_atom('UTF8_STRING')
+        prop = win.get_full_property(net_wm_name, utf8_string)
+        if prop and prop.value:
+            val = prop.value
+            return val.decode(errors='replace') if isinstance(val, bytes) else str(val)
+    except Exception:
+        pass
+    return ''
+
+def is_x11_window_game(x11_disp, win, game_pids):
+    """Match an X11/XWayland window by Re-Fragment.exe PID, WM_CLASS, or optional --title."""
+    wtitle = get_window_title(x11_disp, win).lower()
+    if 'launcher' in wtitle:
+        return False
+    if a.title and a.title.lower() in wtitle:
+        return True
+    try:
+        net_wm_pid = x11_disp.intern_atom('_NET_WM_PID')
+        prop = win.get_full_property(net_wm_pid, 0)
+        if prop and prop.value and int(prop.value[0]) in game_pids:
+            return True
+    except Exception:
+        pass
+    try:
+        wm_class = win.get_wm_class()
+        if wm_class and any('re-fragment.exe' in c.lower() for c in wm_class):
+            return True
+    except Exception:
+        pass
+    return False
+
+def is_game_focused_wayland(x11_disp, game_pids):
+    if x11_disp is not None:
+        try:
+            root = x11_disp.screen().root
+            net_active = x11_disp.intern_atom('_NET_ACTIVE_WINDOW')
+            prop = root.get_full_property(net_active, 0)
+            if prop and prop.value and prop.value[0]:
+                active_win = x11_disp.create_resource_object('window', prop.value[0])
+                if is_x11_window_game(x11_disp, active_win, game_pids):
+                    return True
+            w = x11_disp.get_input_focus().focus
+            while hasattr(w, 'id') and w.id != root.id:
+                if is_x11_window_game(x11_disp, w, game_pids):
+                    return True
+                w = w.query_tree().parent
+            return False
+        except Exception:
+            pass
+    return False
+
 
 def run_x11():
     try:
@@ -144,8 +245,9 @@ def run_x11():
     keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ['i', 'j', 'k', 'l', 'F8', 'Tab', 'space', 'm', 'z', 'x', 'f']}
     held = set(); enabled = False; buttons=0; rem = [0., 0.]
     retry_until = 0.; next_retry = 0.
-  
+    
     f8_armed = True; f8_released_at=None
+    game_pids = set(); last_pid_scan = 0.
     def key(k, on):
         if on == (k in held): return
         xtest.fake_input(d,X.KeyPress if on else X.KeyRelease,keys[k]); d.sync()
@@ -156,10 +258,8 @@ def run_x11():
     def focused():
         try:
             w=d.get_input_focus().focus
-            while hasattr(w,'get_wm_name') and w.id != root.id:
-                name=w.get_wm_name() or ''
-                if isinstance(name,bytes): name=name.decode(errors='replace')
-                if a.title.lower() in name.lower() and 'launcher' not in name.lower(): return w
+            while hasattr(w,'id') and w.id != root.id:
+                if is_x11_window_game(d, w, game_pids): return w
                 w=w.query_tree().parent
         except Exception: pass
         return None
@@ -179,7 +279,7 @@ def run_x11():
             if toggle:
                 f8_released_at=None
                 pressed=f8_armed
-                f8_armed=False
+                f8_armed=False          
             else:
                 pressed = False
                 if f8_released_at is None: f8_released_at=now
@@ -245,10 +345,19 @@ def run_evdev():
         p.error('Run the companion as your normal desktop user, not root.')
     worker_path = Path('/usr/local/libexec/refragmented/input-worker.py')
     if not worker_path.is_file():
-        p.error('Wayland input worker not installed. Run the installer described in the README.')
+        p.error('Wayland input worker not installed. Run: sudo sh wayland-worker.sh --install')
     sudo = shutil.which('sudo')
     if not sudo:
         p.error('sudo is required to authorize the Wayland input worker.')
+    x11_disp = None
+    if os.environ.get('DISPLAY'):
+        try:
+            from Xlib import display
+            x11_disp = display.Display()
+        except Exception:
+            x11_disp = None
+    if x11_disp is None:
+        p.error('Cannot verify game window focus on Wayland. Install python3-xlib (sudo apt install python3-xlib).')
     command = [sudo, '-k', '-u', 'refragmented-input', '-H', '--',
                '/usr/bin/python3', '-I', '-u', str(worker_path),
                '--sensitivity', str(a.sensitivity)]
@@ -260,9 +369,16 @@ def run_evdev():
     except OSError as exc:
         p.error(f'Unable to start the Wayland input worker: {exc}')
 
-    def heartbeat():
+    def drain_worker():
         try:
-            os.write(worker.stdin.fileno(), b'\n')
+            for line in iter(worker.stdout.readline, b''):
+                print(line.decode(errors='replace').rstrip(), flush=True)
+        except OSError:
+            pass
+
+    def send_cmd(msg):
+        try:
+            os.write(worker.stdin.fileno(), msg)
             return True
         except OSError:
             return False
@@ -274,22 +390,48 @@ def run_evdev():
             print(line.decode(errors='replace').rstrip(), flush=True)
         else:
             p.error('Wayland input worker did not initialize. Check the authorization and setup above.')
+        threading.Thread(target=drain_worker, daemon=True).start()
         os.set_blocking(worker.stdin.fileno(), False)
-        if not heartbeat():
+        if not send_cmd(b'FOCUS:0\n'):
             p.error('Wayland input worker exited during startup.')
         launcher = start_launcher()
+        print('Wayland backend active. Focus the game and press F8 to toggle mouse look.', flush=True)
+        last_proc_check = 0.0
+        game_pids = set()
+        last_focus = None
+        last_pids = None
         while True:
             if wine_exited.is_set():
                 print('Wine prefix closed. Exiting helper.', flush=True)
                 break
-            if worker.poll() is not None or not heartbeat():
+            if worker.poll() is not None:
                 p.error('Wayland input worker stopped. The game has not been terminated.')
             if launcher is not None:
                 launcher.poll()
-            wine_exited.wait(0.5)
+            now = time.monotonic()
+            if now - last_proc_check >= 1.0:
+                game_pids = get_game_pids()
+                last_proc_check = now
+            focused_now = bool(game_pids) and is_game_focused_wayland(x11_disp, game_pids)
+            if focused_now != last_focus or game_pids != last_pids:
+                print(f'Game window focused: {focused_now} (PIDs: {sorted(game_pids)})', flush=True)
+                last_focus = focused_now
+                last_pids = set(game_pids)
+            if not send_cmd(b'FOCUS:1\n' if focused_now else b'FOCUS:0\n'):
+                p.error('Lost connection to Wayland input worker.')
+            wine_exited.wait(0.05)
     except KeyboardInterrupt:
         pass
     finally:
+        if x11_disp is not None:
+            try:
+                x11_disp.close()
+            except Exception:
+                pass
+        try:
+            os.write(worker.stdin.fileno(), b'FOCUS:0\n')
+        except OSError:
+            pass
         worker.stdin.close()
         try:
             worker.wait(timeout=12)
