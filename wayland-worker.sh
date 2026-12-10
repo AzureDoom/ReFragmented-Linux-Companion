@@ -6,6 +6,7 @@ worker_dir=/usr/local/libexec/refragmented
 worker_file="$worker_dir/input-worker.py"
 rule=/etc/udev/rules.d/99-refragmented-worker-uinput.rules
 module=/etc/modules-load.d/refragmented-uinput.conf
+sudoers_file=/etc/sudoers.d/refragmented-worker
 
 show_help() {
     cat <<EOF
@@ -14,11 +15,15 @@ Usage: sudo ./$(basename "$0") [OPTION]
 Manage the isolated Wayland evdev/uinput input worker for Re-Fragmented.
 
 Options:
-  --install     Create the dedicated '$account' system user, configure udev/uinput
-                permissions, and install the focus-locked input worker script.
-  --uninstall   Remove the input worker script, udev/module rules, and the
-                '$account' system user and group.
-  -h, --help    Show this help message and exit.
+  --install               Create the dedicated '$account' system user, configure
+                          udev/uinput permissions, and install the focus-locked
+                          input worker script (password required at each launch).
+  --install-passwordless  Same as --install, plus prompt to configure a scoped
+                          sudoers rule ($sudoers_file) allowing the invoking
+                          user to launch only this worker without a password.
+  --uninstall             Remove the input worker script, udev/module rules,
+                          optional scoped sudoers rule, and '$account' user/group.
+  -h, --help              Show this help message and exit.
 EOF
 }
 
@@ -38,8 +43,83 @@ verify_account_safety() {
     fi
 }
 
+configure_passwordless_sudo() {
+    target_user="${SUDO_USER:-}"
+    if [ -z "$target_user" ] || [ "$target_user" = root ]; then
+        echo 'Unable to determine non-root desktop user from SUDO_USER; skipping passwordless sudoers setup.' >&2
+        exit 1
+    fi
+    if ! getent passwd "$target_user" >/dev/null; then
+        echo "Target user '$target_user' does not exist; refusing to create sudoers rule." >&2
+        exit 1
+    fi
+    if ! command -v visudo >/dev/null 2>&1; then
+        echo 'visudo is required to safely validate sudoers rules; install sudo first.' >&2
+        exit 1
+    fi
+
+    cat <<EOF
+
+================================================================================
+SECURITY NOTICE: Optional Scoped Passwordless Worker Authorization
+================================================================================
+You requested --install-passwordless for user '$target_user'.
+
+What this changes:
+  * Creates '$sudoers_file' allowing '$target_user' to run ONLY:
+      /usr/bin/python3 -I -u $worker_file *
+    as the restricted '$account' service user without a password prompt.
+
+Protections kept in place:
+  * '$target_user' is NOT added to the 'input' group and gets NO direct access
+    to /dev/input/* or /dev/uinput.
+  * The worker is owned by root (0644), runs with Python isolated mode (-I),
+    only emits 8 game keys (I/J/K/L/X/Z/F/M), and refuses capture unless
+    Re-Fragment.exe is running and focused.
+
+Residual risks to accept:
+  * Any process running as '$target_user' can invoke this specific worker command
+    without a password prompt.
+  * While the game window is actively focused and F8 capture is toggled on, the
+    worker reads raw mouse/keyboard events and injects those 8 game keys.
+  * If you prefer prompting for your password at each launch, answer 'N' below
+    (or run 'sudo ./$(basename "$0") --install' instead).
+================================================================================
+EOF
+
+    if [ ! -t 0 ]; then
+        echo 'No interactive terminal available to confirm security prompt; aborting passwordless setup.' >&2
+        exit 1
+    fi
+
+    printf "Accept these risks and enable passwordless launch for '%s'? [y/N]: " "$target_user"
+    read -r answer
+    case "$answer" in
+        [yY]|[yY][eE][sS])
+            tmp_sudoers=$(mktemp)
+            trap 'rm -f -- "$tmp_sudoers"' EXIT HUP INT TERM
+            printf '%s ALL=(%s) NOPASSWD: /usr/bin/python3 -I -u %s *\n' \
+                "$target_user" "$account" "$worker_file" > "$tmp_sudoers"
+            chmod 0440 "$tmp_sudoers"
+            if ! visudo -cf "$tmp_sudoers" >/dev/null; then
+                echo 'Generated sudoers rule failed visudo validation; aborting.' >&2
+                exit 1
+            fi
+            install -o root -g root -m 0440 "$tmp_sudoers" "$sudoers_file"
+            rm -f -- "$tmp_sudoers"
+            trap - EXIT HUP INT TERM
+            echo "Scoped passwordless sudoers rule installed at $sudoers_file."
+            ;;
+        *)
+            rm -f -- "$sudoers_file"
+            echo 'Declined. Standard password-prompted mode remains active.'
+            ;;
+    esac
+}
+
 do_install() {
-    require_root '--install'
+    mode="$1"
+    require_root "$mode"
 
     if ! getent group input >/dev/null; then
         echo 'This installer requires a distribution with an input group for evdev devices.' >&2
@@ -277,6 +357,13 @@ EOF
         echo 'Worker cannot access /dev/uinput. Check conflicting udev rules and see the README.' >&2
         exit 1
     fi
+
+    if [ "$mode" = '--install-passwordless' ]; then
+        configure_passwordless_sudo
+    else
+        rm -f -- "$sudoers_file"
+    fi
+
     echo 'Wayland worker installed. Run refragmented-linux.py as your normal desktop user.'
 }
 
@@ -291,7 +378,7 @@ do_uninstall() {
         fi
     fi
 
-    rm -f -- "$worker_file" "$rule" "$module"
+    rm -f -- "$worker_file" "$rule" "$module" "$sudoers_file"
     if [ -d "$worker_dir" ]; then
         rmdir "$worker_dir" || true
     fi
@@ -321,12 +408,12 @@ case "${1:-}" in
         show_help
         exit 0
         ;;
-    --install)
+    --install|--install-passwordless)
         if [ "$#" -gt 1 ]; then
             echo "Unexpected argument: $2" >&2
             exit 1
         fi
-        do_install
+        do_install "$1"
         ;;
     --uninstall)
         if [ "$#" -gt 1 ]; then
