@@ -13,6 +13,7 @@ No game executable modifications are required. The toolkit does not distribute t
 - Automatic game process and window detection from `Re-Fragment.exe` (via `WM_CLASS`, `_NET_WM_PID`, and Wine prefix `/proc` matching, surviving version/title changes across patches).
 - Automatic mouse release and input lockdown when the game loses focus or exits on both X11 and Wayland.
 - Native Wayland support through a separately authorized, focus-locked evdev/uinput worker, with device reconnection and capture release if the last keyboard or captured mouse is lost.
+- Optional opt-in scoped passwordless worker authorization (`--install-passwordless`) with interactive security confirmation, defaulting to standard password-prompted `sudo` (`--install`).
 - Automatic helper shutdown when the Wine prefix exits.
 - Configurable mouse sensitivity and vertical inversion.
 - Wine launcher startup using the correct installation directory.
@@ -52,7 +53,17 @@ Download or extract the toolkit, review the script code, then run from its direc
 sudo sh wayland-worker.sh --install
 ```
 
-The installer creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does not install a sudoers rule or grant your desktop user any new group membership. Re-run `sudo sh wayland-worker.sh --install` after updating the script; stop any running worker first.
+The default `--install` creates a dedicated non-login `refragmented-input` service account, grants that account (not your desktop user) access to the `input` group, installs administrator-owned worker code under `/usr/local/libexec/refragmented`, and configures `/dev/uinput` for the worker's private primary group. It does **not** install a sudoers rule or grant your desktop user any new group membership, so `sudo` will prompt for your password at each launch. Re-run `sudo sh wayland-worker.sh --install` after updating the script; stop any running worker first.
+
+#### Optional: Scoped passwordless launch (`--install-passwordless`)
+
+If you prefer not to type your password every time you launch the game on Wayland, you can opt into a narrowly scoped `sudoers` rule (`/etc/sudoers.d/refragmented-worker`):
+
+```bash
+sudo sh wayland-worker.sh --install-passwordless
+```
+
+This displays a security notice explaining the exact rule and residual risks, and requires interactive confirmation (`[y/N]`) before writing `/etc/sudoers.d/refragmented-worker` (validated with `visudo -cf`). Your desktop user still receives **no** direct `input` group membership or `/dev/uinput` permissions, and the rule permits running **only** `/usr/bin/python3 -I -u /usr/local/libexec/refragmented/input-worker.py` as `refragmented-input`. Declining the prompt—or re-running `sudo sh wayland-worker.sh --install`—removes the drop-in and returns to standard password-prompted mode.
 
 Launch normally from a terminal in your graphical session:
 
@@ -60,13 +71,13 @@ Launch normally from a terminal in your graphical session:
 python3 refragmented-linux.py --backend evdev
 ```
 
-The companion invokes the protected worker as the dedicated account using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. With ordinary password-based sudo policy, this prompts for a password at each launch. Your account must already be authorized by the administrator to run this command as the service account. No passwordless rule is installed or recommended. The worker never runs as root, launches Wine, or accepts arbitrary input-injection commands. Wine starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
+By default, the companion invokes the protected worker using `sudo -k -u refragmented-input`, requesting fresh authorization under the system's sudo policy. If you opted into `--install-passwordless` and `sudo -n -l` verifies the scoped rule is active, the companion automatically uses `sudo -n` instead. The worker never runs as root, launches Wine, or accepts arbitrary input-injection commands. Wine starts from the normal desktop process after the worker is ready and does not inherit the worker's group credentials. The worker closes its devices when the companion disconnects or its heartbeat expires (normally within ten seconds of the last heartbeat).
 
 **Security and limitations:** The Wayland worker is fail-closed and locked to the game: the companion verifies that `Re-Fragment.exe` is running in the target Wine prefix and that the game window (`re-fragment.exe`) is actively focused before allowing mouse capture or virtual key injection. If the game loses focus or exits, the worker immediately releases the mouse and all virtual keys. However, while authorized, the worker still has raw device permissions; only install trusted releases and authorize the worker when you intend to use it. Existing group memberships, ACLs, sudo policy and other tools can independently grant input access. X11 users do not need the worker or any of these permissions. Do not run the companion or Wine as root.
 
 #### Migrating from older Wayland instructions
 
-If you previously installed this project's passwordless sudoers drop-in, remove it and validate the remaining sudo configuration:
+If you previously installed an older, broad passwordless sudoers drop-in, remove it and validate the remaining sudo configuration:
 
 ```bash
 sudo rm -f /etc/sudoers.d/refragmented
@@ -97,7 +108,7 @@ Stop the companion and run:
 sudo sh wayland-worker.sh --uninstall
 ```
 
-This removes the dedicated account, installed worker, and the project's new udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
+This removes the dedicated account, installed worker, optional `/etc/sudoers.d/refragmented-worker` rule, and the project's udev and module-load configuration. It does not modify unrelated input grants. Reboot if needed to ensure device permissions reflect your distribution's remaining rules. X11 can still run without any installed worker.
 
 Wayland capture automatically ungrabs the mouse and disables custom controls whenever the game window loses focus, closes, or is not running. Use a relative mouse and a separate F8-capable keyboard event device; devices combining keyboard and relative mouse events on one node are not used as the F8 keyboard. XWayland may work with the X11 backend, but mouse capture is not guaranteed.
 
