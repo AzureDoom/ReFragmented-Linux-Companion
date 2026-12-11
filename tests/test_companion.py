@@ -1,0 +1,279 @@
+"""Run with: HOME=<tmp> python3 tests/test_companion.py <path-to-refragmented-linux.py>"""
+import dataclasses, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+# Never touch the real user's files: everything lives under the throwaway HOME.
+if not str(Path.home()).startswith(tempfile.gettempdir()):
+    sys.exit("Run with HOME set to a temporary folder, e.g. HOME=\"$(mktemp -d)\"")
+os.environ["XDG_CONFIG_HOME"] = str(Path.home() / ".config")
+os.environ["XDG_DATA_HOME"] = str(Path.home() / ".local/share")
+
+SCRIPT = Path(sys.argv[1]).resolve()
+spec = importlib.util.spec_from_file_location("rf", SCRIPT)
+rf = importlib.util.module_from_spec(spec)
+sys.modules["rf"] = rf
+spec.loader.exec_module(rf)
+HOME = Path.home()
+failures = 0
+
+def check(name, cond, detail=""):
+    global failures
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
+    if not cond:
+        failures += 1
+
+def raises(fn, exc=rf.ToolError):
+    try:
+        fn()
+    except exc:
+        return True
+    except SystemExit:
+        return exc is SystemExit
+    return False
+
+P = rf.build_parser()
+# --- argument parsing ---
+a = P.parse_args(["--sensitivity", "1.5", "--no-invert-y", "--scroll-zoom", "--scroll-step", "2", "--save-config"])
+check("args: save-config alias", a.save_defaults and a.sensitivity == 1.5 and a.invert_y is False and a.scroll_zoom)
+for bad in (["--sensitivity", "nan"], ["--sensitivity", "inf"], ["--sensitivity", "0"], ["--scroll-step", "-1"], ["--scroll-step", "11"]):
+    check(f"args: rejects {bad}", raises(lambda: P.parse_args(bad), SystemExit))
+check("args: runner+proton-path conflict", raises(lambda: rf.main(["--runner", "wine", "--proton-path", "/x"]), SystemExit))
+check("args: exclusive actions", raises(lambda: rf.main(["--show-defaults", "--clear-defaults"]), SystemExit))
+
+# --- config ---
+cfgp = HOME / "cfg.json"
+cfgp.write_text(json.dumps({"runner": "/x/wine", "sensitivity": "fast", "scroll_step": 99, "invert_y": 1, "backend": "evil", "wine_prefix": "/p"}))
+c = rf.load_saved_config(cfgp)
+check("config: drops bad types", c == {"runner": "/x/wine", "wine_prefix": "/p"}, c)
+cfgp.write_text("{not json")
+check("config: invalid json -> {}", rf.load_saved_config(cfgp) == {})
+s = rf.merge_settings(P.parse_args([]), {"sensitivity": 2.0, "scroll_zoom": True, "backend": "x11"})
+check("config: saved values used", s.sensitivity == 2.0 and s.scroll_zoom and s.backend == "x11" and s.scroll_step == 1.0)
+s = rf.merge_settings(P.parse_args(["--no-scroll-zoom", "--sensitivity", "3"]), {"sensitivity": 2.0, "scroll_zoom": True})
+check("config: flags override saved", s.sensitivity == 3 and not s.scroll_zoom)
+rf.save_config({"a": 1, "b": None}, cfgp)
+check("config: saved 0600, None dropped", oct(cfgp.stat().st_mode & 0o777) == "0o600" and json.loads(cfgp.read_text()) == {"version": 2, "a": 1})
+
+# --- scroll speed ---
+check("scroll: faster/slower steps", rf.adjust_scroll_step(1.0, True) == 1.25 and rf.adjust_scroll_step(1.0, False) == 0.8)
+check("scroll: clamped", rf.adjust_scroll_step(9.5, True) == 10.0 and rf.adjust_scroll_step(0.11, False) == 0.1)
+check("scroll: notch matches a quick mouse flick at default settings", abs(rf.scroll_notch_hold(1.0, 1.0) - 0.10) < 1e-9)
+check("scroll: scales with sensitivity", rf.scroll_notch_hold(2.0, 1.5) == rf.scroll_notch_hold(1.0, 1.0) * 3)
+cfgp.write_text(json.dumps({"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.0}))
+check("scroll: saved into existing config", rf.update_saved_setting("scroll_step", 1.25, cfgp)
+      and json.loads(cfgp.read_text()) == {"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.25})
+check("scroll: not saved without config", not rf.update_saved_setting("scroll_step", 2.0, HOME / "missing.json"))
+
+# --- camera taps ---
+t = rf.CameraTapper(); now = 0.0; trace = []
+pending = 0.001 + 1e-6  # a tiny nudge right
+for _ in range(20):
+    pending, key_, down_ = t.step(pending, "j", "l", now)
+    trace.append((round(now, 3), key_, down_)); pending = max(0.0, pending - 0.01); now += 0.01
+downs = [x for x in trace if x[2]]
+check("taps: tiny nudge still taps", downs and downs[0][1] == "l", trace)
+# each down phase lasts the full CAMERA_TAP_HALF, even when movement stops mid-press
+t = rf.CameraTapper(); _, k1, d1 = t.step(0.06, "j", "l", 0.0)
+_, k2, d2 = t.step(0.0, "j", "l", 0.01)
+_, k3, d3 = t.step(0.0, "j", "l", 0.031)
+check("taps: press finishes before stopping", (k1, d1, k2, d2) == ("l", True, "l", True) and not d3)
+t = rf.CameraTapper(); t.step(0.06, "j", "l", 0.0)
+_, k4, d4 = t.step(-0.06, "j", "l", 0.01)
+_, k5, d5 = t.step(-0.06, "j", "l", 0.031)
+check("taps: reversal waits for the press, then switches", (k4, d4) == ("l", True) and (k5, d5) == ("j", True), [(k4,d4),(k5,d5)])
+t = rf.CameraTapper(); pattern = []
+p_ = 1.0
+for i in range(12):
+    p_, k_, d_ = t.step(p_, "j", "l", i * 0.01); pattern.append(d_)
+check("taps: steady movement alternates 30 ms down / 30 ms up", pattern[:9] == [True]*3 + [False]*3 + [True]*3, pattern)
+
+# --- runners ---
+def mkexe(path, body="#!/bin/sh\nexit 0\n"):
+    path.parent.mkdir(parents=True, exist_ok=True); path.write_text(body); path.chmod(0o755); return path
+steam = HOME / ".local/share/Steam"
+mkexe(steam / "steamapps/common/Proton 9.0/proton")
+mkexe(steam / "compatibilitytools.d/GE-Proton9-27/proton")
+mkexe(steam / "compatibilitytools.d/GE-Proton10-3/proton")
+mkexe(HOME / ".local/share/lutris/runners/wine/wine-ge-8/bin/wine")
+mkexe(HOME / ".local/share/bottles/runners/soda-7/bin/wine")
+(HOME / ".local/share/lutris/runners/wine/unreadable").mkdir()
+runners = rf.discover_runners()
+names = [r.name for r in runners]
+check("runners: discovered all", {"Proton 9.0", "GE-Proton9-27", "GE-Proton10-3", "Lutris (wine-ge-8)", "Bottles (soda-7)"} <= set(names), names)
+r = rf.resolve_runner("proton", runners, interactive=False)
+check("runners: proton picks newest GE first", r.name == "GE-Proton10-3", r.name)
+check("runners: exact name", rf.resolve_runner("Proton 9.0", runners, False).name == "Proton 9.0")
+check("runners: ambiguous partial errors", raises(lambda: rf.resolve_runner("ge-proton", runners, False)))
+check("runners: unique partial ok", rf.resolve_runner("soda", runners, False).name == "Bottles (soda-7)")
+check("saved proton preferred for --runner proton",
+      rf.saved_runner_of_kind({"runner": "proton", "proton_path": str(steam / "compatibilitytools.d/GE-Proton9-27")}, "proton")
+      == steam / "compatibilitytools.d/GE-Proton9-27/proton")
+check("saved wine not used for --runner proton", rf.saved_runner_of_kind({"runner": str(steam / "compatibilitytools.d/GE-Proton9-27/proton")}, "wine") is None)
+wv = HOME / "worker.py"; wv.write_text((SCRIPT.parent / "wayland-worker.sh").read_text())
+orig_wp = rf.WORKER_PATH; rf.WORKER_PATH = wv
+check("worker version matches wayland-worker.sh", rf.installed_worker_version() == rf.WORKER_VERSION, rf.installed_worker_version())
+wv.write_text("no version here\n"); check("old worker has no version", rf.installed_worker_version() is None)
+rf.WORKER_PATH = orig_wp
+r = rf.resolve_runner(str(steam / "compatibilitytools.d/GE-Proton9-27"), runners, False)
+check("runners: folder path -> proton", r.kind == "proton" and r.executable.name == "proton")
+check("runners: missing path errors", raises(lambda: rf.resolve_runner("/nope/wine", runners, False)))
+
+# --- prefixes ---
+game_files = lambda pf: [mkexe(pf / "drive_c/Games/Re-Fragmented" / rf.LAUNCHER_EXE), mkexe(pf / "drive_c/Games/Re-Fragmented/Data" / rf.GAME_EXE)]
+wpf = HOME / ".wine-refragmented"; game_files(wpf)
+ppf = steam / "steamapps/compatdata/12345"; game_files(ppf / "pfx"); (ppf / "version").write_text("x")
+found = rf.discover_prefixes()
+kinds = {c.path.name: (c.kind, c.has_game) for c in found}
+check("prefixes: wine + proton found with kinds", kinds.get(".wine-refragmented") == ("wine", True) and kinds.get("12345") == ("proton", True), kinds)
+check("prefixes: normalize compatdata", rf.normalize_prefix(ppf, None) == (ppf / "pfx", ppf))
+check("prefixes: normalize pfx", rf.normalize_prefix(ppf / "pfx", None) == (ppf / "pfx", ppf))
+
+# --- install check with a symlink above drive_c (Fedora Atomic style /home link) ---
+link_home = Path(tempfile.mkdtemp()) / "linkhome"
+link_home.symlink_to(HOME)
+lpf = link_home / ".wine-refragmented"
+probs = rf.check_installation(lpf, lpf / rf.GAME_SUBDIR)
+check("install: symlink above drive_c accepted", probs == [], probs)
+(wpf / "drive_c/Games/linked").symlink_to(wpf / "drive_c/Games/Re-Fragmented")
+probs = rf.check_installation(wpf, wpf / "drive_c/Games/linked")
+check("install: symlink inside drive_c rejected", any("Linked directory" in p for p in probs), probs)
+probs = rf.check_installation(wpf, HOME / "elsewhere")
+check("install: outside drive_c rejected", any("inside the selected prefix" in p for p in probs), probs)
+
+# --- process matching ---
+def spawn(env_extra):
+    env = {k: v for k, v in os.environ.items() if k not in ("WINEPREFIX", "STEAM_COMPAT_DATA_PATH")}
+    env.update(env_extra)
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "C:\\Games\\Re-Fragmented\\Data\\Re-Fragment.exe"], env=env, cwd="/")
+m = rf.PrefixMatcher.for_prefix(wpf, wpf, wpf / rf.GAME_SUBDIR)
+wrong = spawn({"WINEPREFIX": str(HOME / ".wine")})
+(HOME / ".wine").mkdir(exist_ok=True)
+time.sleep(0.3)
+check("proc: ~/.wine does not match ~/.wine-refragmented", rf.find_game_pids(m) == set() and not rf.prefix_has_running_processes(m))
+right = spawn({"WINEPREFIX": str(wpf)})
+time.sleep(0.3)
+check("proc: game pid found in prefix", rf.find_game_pids(m) == {right.pid}, rf.find_game_pids(m))
+check("proc: prefix busy", rf.prefix_has_running_processes(m))
+mp = rf.PrefixMatcher.for_prefix(ppf / "pfx", ppf, ppf / "pfx" / rf.GAME_SUBDIR)
+proton_proc = spawn({"STEAM_COMPAT_DATA_PATH": str(ppf)})
+time.sleep(0.3)
+check("proc: proton compatdata match", rf.find_game_pids(mp) == {proton_proc.pid})
+for pr in (wrong, right, proton_proc):
+    pr.kill(); pr.wait()
+check("proc: prefix idle after exit", not rf.prefix_has_running_processes(m))
+
+# --- Steam shortcuts ---
+ud = steam / "userdata/111/config"; ud.mkdir(parents=True)
+user_entry = {"appid": 123, "AppName": "ReFragmented", "Exe": '"/usr/bin/my-own-script"', "StartDir": '"/"', "tags": {}}
+other = {"appid": 77, "AppName": "Other", "Exe": '"/bin/other"', "LastPlayTime": 5}
+(ud / "shortcuts.vdf").write_bytes(rf._encode_vdf_map({"shortcuts": {"0": user_entry, "1": other}}))
+orig_bytes = (ud / "shortcuts.vdf").read_bytes()
+companion = SCRIPT
+rf.upsert_steam_shortcut(ud.parent, rf.WRAPPER_SCRIPT, companion)
+d1 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
+check("vdf: user's same-name shortcut untouched", d1["0"] == user_entry and len(d1) == 3, d1)
+ours = d1["2"]
+check("vdf: new appid computed", ours["appid"] == rf.steam_shortcut_appid(f'"{rf.WRAPPER_SCRIPT}"', "ReFragmented") and ours["appid"] & 0x80000000)
+ours_mod = dict(ours); ours_mod["LastPlayTime"] = 999; d1["2"] = ours_mod
+rf.save_shortcuts_vdf(ud / "shortcuts.vdf", {"shortcuts": d1})
+rf.upsert_steam_shortcut(ud.parent, rf.WRAPPER_SCRIPT, companion)
+d2 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
+check("vdf: update keeps appid and play time", len(d2) == 3 and d2["2"]["LastPlayTime"] == 999 and d2["2"]["appid"] == ours["appid"])
+check("vdf: original backup preserved", (ud / "shortcuts.vdf.refragmented-orig.bak").read_bytes() == orig_bytes)
+rf.remove_shortcuts_items()
+d3 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
+check("vdf: remove only ours", list(d3.values()) == [user_entry, other], d3)
+check("vdf: truncated file raises", raises(lambda: rf._parse_vdf_map(b"\x00shortcuts\x00\x01a\x00b", 0), rf.VDFParseError))
+
+# --- wrapper + desktop entry ---
+ns = P.parse_args(["--sensitivity", "1.5", "--scroll-zoom", "--runner", "GE-Proton9-27", "--title", "it's $HOME", "--backend", "evdev"])
+fwd = rf.forward_shortcut_args(ns)
+wrapper_text = rf.build_wrapper_script(Path("/opt/my dir/refragmented-linux.py"), fwd, rf.CONFIG_PATH)
+wp = HOME / "wrapper.sh"; wp.write_text(wrapper_text)
+check("wrapper: bash -n", subprocess.run(["bash", "-n", str(wp)]).returncode == 0)
+if shutil.which("shellcheck"):
+    sc = subprocess.run(["shellcheck", "-s", "bash", "-S", "warning", str(wp)], capture_output=True, text=True)
+    check("wrapper: shellcheck clean", sc.returncode == 0, sc.stdout[:500])
+else:
+    print("SKIP wrapper: shellcheck not installed")
+out = subprocess.run(["bash", "-c", f'source <(sed -n "/^EXTRA_ARGS=/p" {wp}); printf "%s\\n" "${{EXTRA_ARGS[@]}}"'], capture_output=True, text=True).stdout.splitlines()
+check("wrapper: args survive quoting", out == fwd, out)
+check("desktop: exec quoting", rf.desktop_exec_quote("/a b/c$d") == '"/a b/c\\\\$d"', rf.desktop_exec_quote("/a b/c$d"))
+
+# --- end-to-end CLI (subprocess, non-interactive) ---
+def cli(*args):
+    return subprocess.run([sys.executable, str(SCRIPT), *args, "--non-interactive"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+fake_wine = mkexe(HOME / "bin/wine")
+r1 = cli("--runner", str(fake_wine), "--wine-prefix", str(wpf), "--check-only", "--save-defaults", "--scroll-zoom")
+check("cli: check-only passes + saves", r1.returncode == 0 and "Installation check passed" in r1.stdout, r1.stdout + r1.stderr)
+r2 = cli("--show-defaults")
+check("cli: show-defaults", "scroll_zoom: True" in r2.stdout and str(wpf) in r2.stdout, r2.stdout)
+fake_wine.unlink()
+r3 = cli("--check-only")
+check("cli: missing saved runner falls back with warning", "no longer exists" in r3.stderr, r3.stderr)
+r4 = cli("--clear-defaults")
+check("cli: clear-defaults", "Removed saved defaults" in r4.stdout and not rf.CONFIG_PATH.exists(), r4.stdout)
+legacy = {"runner": "proton", "proton_path": str(steam / "compatibilitytools.d/GE-Proton9-27"), "wine_prefix": str(ppf), "scroll_step": 1.0}
+rf.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True); rf.CONFIG_PATH.write_text(json.dumps(legacy))
+r5 = cli("--check-only")
+check("cli: earlier-release config works", r5.returncode == 0 and "GE-Proton9-27" in r5.stdout, r5.stdout + r5.stderr)
+r5b = cli("--runner", "proton", "--check-only")
+check("cli: --runner proton keeps the saved build", "GE-Proton9-27" in r5b.stdout and "GE-Proton10-3" not in r5b.stdout, r5b.stdout + r5b.stderr)
+rf.CONFIG_PATH.unlink()
+r6 = cli("--list-runners")
+check("cli: list-runners", "GE-Proton10-3 [proton]" in r6.stdout, r6.stdout)
+r7 = cli("--cleanup")
+check("cli: cleanup refuses non-interactive", r7.returncode == 2 and "requires interactive" in r7.stderr, r7.stderr)
+r8 = cli("--runner", "proton", "--wine-prefix", str(HOME / "empty"), "--check-only")
+check("cli: failed check prints proton setup help", r8.returncode == 1 and "STEAM_COMPAT_DATA_PATH" in r8.stdout, r8.stdout + r8.stderr)
+
+r9 = cli("--create-shortcuts", "--sensitivity", "2")
+desktop = HOME / ".local/share/applications/refragmented-linux.desktop"
+d4 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
+check("cli: create-shortcuts", r9.returncode == 0 and desktop.is_file() and rf.WRAPPER_SCRIPT.is_file()
+      and len(d4) == 3 and "--sensitivity 2.0" in rf.WRAPPER_SCRIPT.read_text().replace("'", ""), r9.stdout + r9.stderr)
+r10 = cli("--remove-shortcuts")
+d5 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
+check("cli: remove-shortcuts", r10.returncode == 0 and not desktop.exists() and not rf.WRAPPER_SCRIPT.exists() and len(d5) == 2, r10.stdout + r10.stderr)
+
+# --- key bindings ---
+B = rf.DEFAULT_BINDINGS
+check("bindings: defaults unchanged", B == {"capture": ("f8",), "scroll_mode": ("f9",), "circle": ("mouse_left",),
+      "cross": ("mouse_right", "space"), "square": ("mouse_middle",), "triangle": ("tab",)}, B)
+check("bindings: parse list", rf.parse_binding_inputs("triangle", "Q, mouse_back") == ("q", "mouse_back"))
+for act, txt in [("triangle", "m"), ("triangle", "f2"), ("circle", "f12"), ("cross", "enter"), ("circle", "w"), ("cross", "shift"), ("capture", "mouse_back"), ("capture", "none"),
+                 ("bogus", "q"), ("square", "nosuchkey"), ("square", "")]:
+    check(f"bindings: rejects {act}={txt}", raises(lambda: rf.parse_binding_inputs(act, txt), rf.BindingError))
+check("bindings: none unbinds a face button", rf.parse_binding_inputs("square", "none") == ())
+check("bindings: reserved keys not offered", not (rf.RESERVED_KEYS & {n for n in rf.INPUTS if n not in rf.RESERVED_KEYS}))
+check("bindings: duplicate across actions", raises(lambda: rf.check_binding_conflicts({**B, "triangle": ("space",)}), rf.BindingError))
+check("bindings: bad saved entry ignored", rf.load_bindings({"triangle": ["m"], "square": ["q"]}) == {**B, "square": ("q",)})
+check("bindings: conflicting saved -> defaults", rf.load_bindings({"triangle": ["f8"]}) == B)
+st = rf.Settings(install_dir=None, scroll_zoom=False, title=None, bindings={**B, "triangle": ("q", "mouse_back"), "square": ()},
+                 steam_path=None, invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0)
+wa = rf.worker_args(st)
+check("bindings: worker args carry only changed actions",
+      wa[wa.index("--bind"):] == ["--bind", "square=none", "--bind", "triangle=KEY_Q,BTN_SIDE"], wa)
+check("bindings: default worker args have no --bind", "--bind" not in rf.worker_args(dataclasses.replace(st, bindings=dict(B))))
+check("bindings: every input has an X11 and evdev name", all(isinstance(x, (str, tuple)) and c.startswith(("KEY_", "BTN_"))
+      for x, c in rf.INPUTS.values()))
+
+rb1 = cli("--bind", "triangle=q,mouse_back", "--bind", "square=none")
+saved_b = json.loads(rf.CONFIG_PATH.read_text()).get("bindings") if rf.CONFIG_PATH.exists() else None
+check("cli: --bind saves only changes", rb1.returncode == 0 and saved_b == {"triangle": ["q", "mouse_back"], "square": []}, rb1.stdout + rb1.stderr)
+check("cli: bindings-only config still counts as first run", "wine_prefix" not in rf.load_saved_config())
+rb2 = cli("--bind", "circle=j")
+check("cli: --bind reserved refused, nothing changed", rb2.returncode == 2 and "reserved" in rb2.stderr
+      and json.loads(rf.CONFIG_PATH.read_text())["bindings"] == saved_b, rb2.stderr)
+rb3 = cli("--bind", "circle=q")
+check("cli: --bind duplicate refused", rb3.returncode == 2 and "bound to both" in rb3.stderr, rb3.stderr)
+rb4 = cli("--show-bindings")
+check("cli: --show-bindings marks changes", "[default: tab]" in rb4.stdout and "Reserved" in rb4.stdout, rb4.stdout)
+rb5 = cli("--reset-bindings", "square")
+check("cli: reset one action", json.loads(rf.CONFIG_PATH.read_text())["bindings"] == {"triangle": ["q", "mouse_back"]}, rb5.stdout + rb5.stderr)
+rb6 = cli("--reset-bindings")
+check("cli: reset all removes bindings", rb6.returncode == 0 and "bindings" not in json.loads(rf.CONFIG_PATH.read_text()), rb6.stdout + rb6.stderr)
+rf.CONFIG_PATH.unlink()
+
+print(f"\n{failures} failure(s)")
+sys.exit(1 if failures else 0)
