@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+import contextlib
 import dataclasses
 import json
 import math
@@ -15,11 +16,11 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import NoReturn
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 APP_NAME = "ReFragmented"
 LAUNCHER_EXE = "Re-Fragment Launcher.exe"
@@ -33,7 +34,7 @@ WORKER_PATH = WORKER_DIR / "input-worker.py"
 WORKER_UDEV_RULE = Path("/etc/udev/rules.d/99-refragmented-worker-uinput.rules")
 WORKER_MODULE_CONF = Path("/etc/modules-load.d/refragmented-uinput.conf")
 WORKER_SCRIPT_NAME = "wayland-worker.sh"
-WORKER_VERSION = "4.2"  # must match WORKER_VERSION inside wayland-worker.sh
+WORKER_VERSION = "4.4"  # must match WORKER_VERSION inside wayland-worker.sh
 WORKER_SCROLL_STEP_PREFIX = "REFRAGMENTED_SCROLL_STEP="  # the worker reports Shift/Ctrl+F9 changes
 LEGACY_UNINSTALL_SCRIPT_NAME = "uninstall-wayland.sh"
 
@@ -56,6 +57,10 @@ SCROLL_MAX_HOLD = 0.5
 CAMERA_TAP_HALF = 0.03
 CAMERA_MIN_MOVE = 0.05
 CONFIG_VERSION = 2
+# --block-real-keys: stop the physical game keys the helper presses itself (GAME_KEYS) from
+# reaching the game, so only the helper's own presses count. Off by default.
+BLOCK_MODES = ("off", "mouselook", "always")
+GAME_KEYS = ("i", "j", "k", "l", "x", "z", "f", "m")
 
 
 def _xdg_dir(var: str, fallback: str) -> Path:
@@ -116,6 +121,13 @@ def is_file(path: Path) -> bool:
 def is_dir(path: Path) -> bool:
     try:
         return path.is_dir()
+    except OSError:
+        return False
+
+
+def is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
     except OSError:
         return False
 
@@ -459,6 +471,8 @@ def load_saved_config(config_path: Path = CONFIG_PATH) -> dict:
         clean["bindings"] = data["bindings"]  # validated by load_bindings
     if clean.get("backend") not in (None, "auto", "x11", "evdev"):
         clean.pop("backend")
+    if data.get("block_real_keys") in BLOCK_MODES:
+        clean["block_real_keys"] = data["block_real_keys"]
     for key in ("invert_y", "scroll_zoom"):
         if isinstance(data.get(key), bool):
             clean[key] = data[key]
@@ -487,6 +501,7 @@ class Settings:
     title: str | None
     steam_path: Path | None
     install_dir: Path | None
+    block_real_keys: str = "off"
     bindings: dict = dataclasses.field(default_factory=lambda: dict(DEFAULT_BINDINGS))
 
 
@@ -506,6 +521,7 @@ def merge_settings(args: argparse.Namespace, saved: dict) -> Settings:
         title=pick("title", None),
         steam_path=steam.expanduser().absolute() if steam else None,
         install_dir=install.expanduser().absolute() if install else None,
+        block_real_keys=pick("block_real_keys", "off"),
         bindings=load_bindings(saved.get("bindings")),
     )
 
@@ -526,6 +542,7 @@ def config_payload(settings: Settings, runner: Runner | None, prefix: Path) -> d
         "invert_y": settings.invert_y,
         "scroll_zoom": settings.scroll_zoom,
         "scroll_step": settings.scroll_step,
+        "block_real_keys": settings.block_real_keys,
         "bindings": changed_bindings(settings.bindings) or None,
     }
 
@@ -569,24 +586,40 @@ def handle_show_defaults() -> None:
         print(f"No saved defaults ({CONFIG_PATH} does not exist).")
         return
     saved = load_saved_config()
+    bindings = saved.pop("bindings", None)
     print(f"Saved defaults ({CONFIG_PATH}):")
     if not saved:
-        print("  (empty or invalid)")
+        print("  (none)")
     for key, value in saved.items():
         print(f"  {key}: {value}")
+    if bindings:
+        print("  key bindings: changed (see --show-bindings)")
 
 
-def handle_clear_defaults() -> None:
+def remove_config() -> bool:
+    """Delete config.json (and its folder when empty). False if there was nothing to delete."""
     try:
         CONFIG_PATH.unlink()
     except FileNotFoundError:
+        return False
+    with contextlib.suppress(OSError):
+        CONFIG_DIR.rmdir()
+    return True
+
+
+def handle_clear_defaults() -> None:
+    """Forget the saved runner, prefix and control settings. Key bindings have --reset-bindings."""
+    if not is_file(CONFIG_PATH):
         print(f"No saved defaults to clear ({CONFIG_PATH} does not exist).")
         return
-    print(f"Removed saved defaults: {CONFIG_PATH}")
-    try:
-        CONFIG_DIR.rmdir()
-    except OSError:
-        pass
+    bindings = changed_bindings(load_bindings(load_saved_config().get("bindings")))
+    if bindings:
+        atomic_write_text(CONFIG_PATH, json.dumps({"version": CONFIG_VERSION, "bindings": bindings}, indent=2) + "\n",
+                          mode=0o600)
+        print(f"Removed saved defaults from {CONFIG_PATH}; your key bindings were kept "
+              "(--reset-bindings resets them).")
+    elif remove_config():
+        print(f"Removed saved defaults: {CONFIG_PATH}")
 
 
 # --- Key bindings ---
@@ -752,6 +785,11 @@ def save_bindings(bindings: dict[str, tuple[str, ...]]) -> None:
     atomic_write_text(CONFIG_PATH, json.dumps(data, indent=2) + "\n", mode=0o600)
 
 
+def block_message(mode: str) -> str:
+    when = "while mouse look is on" if mode == "mouselook" else "while the game has focus"
+    return f"Real {'/'.join(k.upper() for k in GAME_KEYS)} presses are blocked {when}; the helper's own presses still work."
+
+
 def describe_bindings(bindings: dict[str, tuple[str, ...]]) -> str:
     labels = {"capture": "toggle mouse look", "scroll_mode": "toggle scroll zoom (Shift/Ctrl: faster/slower)",
               "circle": "Circle", "cross": "Cross", "square": "Square", "triangle": "Triangle"}
@@ -826,6 +864,8 @@ def worker_args(settings: Settings | None = None) -> list[str]:
         args.append("--invert-y")
     if settings.scroll_zoom:
         args.append("--scroll-zoom")
+    if settings.block_real_keys != "off":
+        args += ["--block-real-keys", settings.block_real_keys]
     for action, names in changed_bindings(settings.bindings).items():
         codes = ",".join(INPUTS[n][1] for n in names) or "none"
         args += ["--bind", f"{action}={codes}"]
@@ -1230,6 +1270,8 @@ def forward_shortcut_args(args: argparse.Namespace) -> list[str]:
         forwarded += ["--scroll-step", str(args.scroll_step)]
     if args.title is not None:
         forwarded += ["--title", args.title]
+    if args.block_real_keys is not None:
+        forwarded += ["--block-real-keys", args.block_real_keys]
     for flag, value in (
         ("--wine-prefix", args.wine_prefix),
         ("--install-dir", args.install_dir),
@@ -1420,15 +1462,10 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None) -> None:
             if status != 0:
                 warn(f"Wayland worker uninstaller exited with status {status}.")
 
-    if is_file(CONFIG_PATH):
-        CONFIG_PATH.unlink()
+    if remove_config():
         print(f"Removed configuration: {CONFIG_PATH}")
     else:
         print(f"Configuration not present: {CONFIG_PATH}")
-    try:
-        CONFIG_DIR.rmdir()
-    except OSError:
-        pass
 
     removed = remove_shortcuts_items(steam_path)
     for item in removed:
@@ -1585,7 +1622,7 @@ def check_installation(prefix: Path, install: Path) -> list[str]:
         # Fedora Atomic or a Steam library reached through a symlink, are fine.
         path = install
         while True:
-            if path.is_symlink():
+            if is_symlink(path):
                 problems.append(f"Linked directory: {path}")
             if path == drive_c:
                 break
@@ -1597,7 +1634,7 @@ def check_installation(prefix: Path, install: Path) -> list[str]:
         for folder, dirs, files in os.walk(install, followlinks=False):
             for name in dirs + files:
                 path = Path(folder) / name
-                if path.is_symlink():
+                if is_symlink(path):
                     problems.append(f"Linked installation entry: {path}")
     return problems
 
@@ -1885,7 +1922,7 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
             flush=True,
         )
     # Game keys the helper sends (fixed: they are the game's own keymap).
-    keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ["i", "j", "k", "l", "m", "z", "x", "f"]}
+    keys = {k: d.keysym_to_keycode(XK.string_to_keysym(k)) for k in GAME_KEYS}
     missing = [k for k, code in keys.items() if not code]
     if missing:
         d.close()
@@ -1933,11 +1970,47 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     game_seen = False
     next_pid_scan = 0.0
 
+    block_win = None  # the game window whose real game-key presses are blocked (--block-real-keys)
+
+    def ignore_error(*_args) -> None:  # the window may vanish between checks
+        return None
+
+    def grab_game_keys(win, grab: bool) -> None:
+        for code in keys.values():
+            if grab:
+                win.grab_key(code, X.AnyModifier, False, X.GrabModeAsync, X.GrabModeAsync, onerror=ignore_error)
+            else:
+                win.ungrab_key(code, X.AnyModifier, onerror=ignore_error)
+        d.sync()
+
+    def set_block(win) -> None:
+        """Block real game-key presses on this window (None: block nothing).
+
+        A passive key grab on the game window sends real presses of those keys to the helper
+        instead of the game, and only while the game window has focus.
+        """
+        nonlocal block_win
+        if (block_win.id if block_win else None) == (win.id if win else None):
+            return
+        if block_win is not None:
+            grab_game_keys(block_win, False)
+        if win is not None:
+            grab_game_keys(win, True)
+        block_win = win
+
     def key(k: str, on: bool) -> None:
         if on == (k in held):
             return
+        if block_win is not None:
+            # Lift the grab for this one key so the helper's own press reaches the game.
+            block_win.ungrab_key(keys[k], X.AnyModifier, onerror=ignore_error)
+            d.sync()
         xtest.fake_input(d, X.KeyPress if on else X.KeyRelease, keys[k])
         d.sync()
+        if block_win is not None:
+            block_win.grab_key(keys[k], X.AnyModifier, False, X.GrabModeAsync, X.GrabModeAsync,
+                               onerror=ignore_error)
+            d.sync()
         if on:
             held.add(k)
         else:
@@ -1967,10 +2040,15 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
             enabled = False
             d.ungrab_pointer(X.CurrentTime)
             d.sync()
+            # Drop button events still queued from the grab, so they can't count at the next capture.
+            while d.pending_events():
+                d.next_event()
 
     launcher = start_launcher(ctx)
     print(f"X11 backend active. Focus the game and use {describe_bindings(settings.bindings)}. "
           "Ctrl+C here exits.", flush=True)
+    if settings.block_real_keys != "off":
+        print(block_message(settings.block_real_keys), flush=True)
     try:
         while True:
             if ctx.exited.is_set():
@@ -2045,21 +2123,29 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                 retry_until = 0.0
                 print("Mouse look: False (capture timed out)", flush=True)
 
+            mode = settings.block_real_keys
+            if mode != "off":
+                set_block(w if w and (mode == "always" or (mode == "mouselook" and enabled)) else None)
+            while d.pending_events():
+                event = d.next_event()
+                if event.type == X.KeyPress:
+                    # A blocked real key press: end the grab it started at once, so the helper's
+                    # own key presses keep reaching the game while the real key is held.
+                    d.ungrab_keyboard(X.CurrentTime)
+                    continue
+                if not (enabled and w) or event.type not in (X.ButtonPress, X.ButtonRelease):
+                    continue
+                if event.detail in (4, 5):  # scroll wheel up/down
+                    if scroll_zoom and event.type == X.ButtonPress:
+                        direction = -1 if (event.detail == 4) ^ settings.invert_y else 1
+                        hold = scroll_notch_hold(settings.sensitivity, scroll_step)
+                        rem[1] = clamp(rem[1] + direction * hold, SCROLL_MAX_HOLD)
+                    continue
+                if event.type == X.ButtonPress:
+                    mouse_down.add(event.detail)
+                else:
+                    mouse_down.discard(event.detail)
             if enabled and w:
-                while d.pending_events():
-                    event = d.next_event()
-                    if event.type not in (X.ButtonPress, X.ButtonRelease):
-                        continue
-                    if event.detail in (4, 5):  # scroll wheel up/down
-                        if scroll_zoom and event.type == X.ButtonPress:
-                            direction = -1 if (event.detail == 4) ^ settings.invert_y else 1
-                            hold = scroll_notch_hold(settings.sensitivity, scroll_step)
-                            rem[1] = clamp(rem[1] + direction * hold, SCROLL_MAX_HOLD)
-                        continue
-                    if event.type == X.ButtonPress:
-                        mouse_down.add(event.detail)
-                    else:
-                        mouse_down.discard(event.detail)
                 pointer = w.query_pointer()
                 dx = pointer.win_x - cx
                 dy = pointer.win_y - cy
@@ -2090,6 +2176,7 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
         pass
     finally:
         release()
+        set_block(None)
         d.ungrab_pointer(X.CurrentTime)
         d.sync()
         d.close()
@@ -2168,6 +2255,10 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
     if not worker_current and changed_bindings(settings.bindings):
         warn("the installed worker is too old for custom key bindings; using the default bindings until it is reinstalled.")
         settings = dataclasses.replace(settings, bindings=dict(DEFAULT_BINDINGS))
+    if not worker_current and settings.block_real_keys != "off":
+        warn("the installed worker is too old for --block-real-keys; real key presses are not blocked "
+             "until it is reinstalled.")
+        settings = dataclasses.replace(settings, block_real_keys="off")
 
     # The game runs under XWayland, so focus is checked through the X11 protocol.
     x11_disp = None
@@ -2235,6 +2326,8 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
         launcher = start_launcher(ctx)
         print(f"Wayland backend active. Focus the game and use {describe_bindings(settings.bindings)}.",
               flush=True)
+        if settings.block_real_keys != "off":
+            print(block_message(settings.block_real_keys), flush=True)
         next_pid_scan = 0.0
         game_pids: set[int] = set()
         last_state: tuple[bool, frozenset[int]] | None = None
@@ -2315,6 +2408,10 @@ def build_parser() -> argparse.ArgumentParser:
     controls.add_argument("--title", default=None,
                           help="Optional window title substring; the game window is found from "
                                f"{GAME_EXE} automatically")
+    controls.add_argument("--block-real-keys", choices=BLOCK_MODES, default=None,
+                          help="Stop your real I/J/K/L/X/Z/F/M presses from reaching the game while the "
+                               "helper's own presses still work: during mouse look only, or always while "
+                               "the game has focus (default off)")
     controls.add_argument("--backend", choices=("auto", "x11", "evdev"), default=None,
                           help="Input backend to use (default: auto-detect graphical session)")
 
@@ -2334,6 +2431,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Save the resolved runner, prefix, backend and control settings as defaults")
     defaults.add_argument("--show-defaults", action="store_true", help="Print saved defaults and exit")
     defaults.add_argument("--clear-defaults", action="store_true", help="Delete saved defaults and exit")
+
     keys_group = p.add_argument_group("key bindings")
     keys_group.add_argument("--bind", action="append", metavar="ACTION=INPUT[,INPUT...]",
                             help="Rebind an action (capture, scroll_mode, circle, cross, square, triangle) "
@@ -2342,10 +2440,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Reset the given actions, or all of them, to the default keys, save, and exit")
     keys_group.add_argument("--show-bindings", action="store_true",
                             help="Show current bindings, reserved keys, and available inputs, then exit")
-    defaults.add_argument("--non-interactive", action="store_true",
-                          help="Do not prompt for runner/prefix selection or saving defaults")
 
     run = p.add_argument_group("launch")
+    run.add_argument("--non-interactive", action="store_true",
+                     help="Never prompt: pick the first detected runner/prefix and skip the save prompt")
     run.add_argument("--no-launch", action="store_true", help="Only run the mouse helper")
     run.add_argument("--check-only", action="store_true",
                      help="Check installation without launching or opening display/input")
@@ -2567,3 +2665,6 @@ if __name__ == "__main__":
     except ToolError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr, flush=True)
+        sys.exit(130)

@@ -24,8 +24,8 @@ Options:
                           sudoers rule ($sudoers_file) allowing the invoking
                           user to launch only this worker without a password.
   --reinstall             Uninstall the existing worker/rules/account and run a
-                          clean --install (preserves passwordless sudoers rule
-                          if already configured, unless --install is run).
+                          clean --install. If the passwordless rule was set up,
+                          it is offered again.
   --reinstall-passwordless
                           Uninstall the existing worker/rules/account and run a
                           clean --install-passwordless.
@@ -92,13 +92,16 @@ Protections kept in place:
     to /dev/input/* or /dev/uinput.
   * The worker is owned by root (0644), runs with Python isolated mode (-I),
     only emits 8 game keys (I/J/K/L/X/Z/F/M), and refuses capture unless
-    Re-Fragment.exe is running and focused.
+    Re-Fragment.exe is running and focused. Only if you turn on the optional
+    --block-real-keys does it also pass your other keyboard keys on, and only
+    while the game is focused.
 
 Residual risks to accept:
   * Any process running as '$target_user' can invoke this specific worker command
     without a password prompt.
-  * While the game window is actively focused and F8 capture is toggled on, the
+  * While the game window is focused and mouse look is on (F8 by default), the
     worker reads raw mouse/keyboard events and injects those 8 game keys.
+    Controllers are never opened.
   * If you prefer prompting for your password at each launch, answer 'N' below
     (or run 'sudo sh $(basename "$0") --install' instead).
 ================================================================================
@@ -170,7 +173,8 @@ do_install() {
     fi
 
     install -d -o root -g root -m 0755 "$worker_dir"
-    cat <<'EOF' > "$worker_file"
+    # Write to a temporary file first, so a failed write never leaves a half-written worker.
+    cat <<'EOF' > "$worker_file.tmp"
 #!/usr/bin/python3 -I -u
 import argparse, os, select, signal, sys, time, evdev
 from evdev import InputDevice, UInput, ecodes as e
@@ -182,6 +186,7 @@ def parse_args():
     p.add_argument('--scroll-zoom', action='store_true')
     p.add_argument('--scroll-step', type=float, default=1.0)
     p.add_argument('--bind', action='append', default=[], metavar='ACTION=CODE[,CODE...]')
+    p.add_argument('--block-real-keys', choices=('off', 'mouselook', 'always'), default='off')
     args = p.parse_args()
     if args.sensitivity <= 0:
         p.error('sensitivity must be positive')
@@ -239,7 +244,7 @@ def parse_bindings(specs):
 
 # Keep these in step with refragmented-linux.py. The companion reads WORKER_VERSION from the
 # installed file and offers a reinstall when it differs from its own.
-WORKER_VERSION = '4.2'
+WORKER_VERSION = '4.4'
 SCROLL_NOTCH_HOLD = 0.10   # seconds of I/K hold per notch at sensitivity 1.0 and scroll step 1.0
 SCROLL_MAX_HOLD = 0.5      # notches add up to this, so steady scrolling keeps the key held
 MIN_SCROLL_STEP = 0.1
@@ -248,6 +253,10 @@ SCROLL_STEP_FACTOR = 1.25  # Shift+F9 faster, Ctrl+F9 slower
 # The game turns the camera once per key-press message, so camera keys are tapped, not held.
 CAMERA_TAP_HALF = 0.03     # seconds down, then as long up, while movement is pending
 CAMERA_MIN_MOVE = 0.05     # every movement taps for at least this long, so small nudges count
+
+# --block-real-keys: real presses of these keys never reach the game; the worker's own do.
+BLOCKED_CODES = (e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_X, e.KEY_Z, e.KEY_F, e.KEY_M)
+VIRTUAL_NAMES = ('refragmented-virtual-input', 'refragmented-keyboard-passthrough')
 
 def is_gamepad(keys):
     # Controllers are never opened, read or grabbed, so they keep working alongside the helper.
@@ -275,6 +284,14 @@ def main():
     os.set_blocking(sys.stdin.fileno(), False)
     ui = UInput({e.EV_KEY: [e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_X, e.KEY_Z, e.KEY_F, e.KEY_M]},
                 name='refragmented-virtual-input')
+    # With --block-real-keys, keyboards are grabbed while blocking is active, and every key except
+    # BLOCKED_CODES is passed on through this device, so typing keeps working.
+    block_mode = args.block_real_keys
+    passthrough = None
+    if block_mode != 'off':
+        passthrough = UInput({e.EV_KEY: [c for c in range(e.KEY_ESC, e.KEY_MICMUTE + 1) if c not in BLOCKED_CODES]},
+                             name='refragmented-keyboard-passthrough')
+    grabbed_kbds = set(); passed_down = set()
 
     keyboards = {}; mice = {}; grabbed_mice = set()
     captured = False; game_focused = False; pressed_keys = set(); sources = {a: set() for a in action_output}
@@ -340,11 +357,42 @@ def main():
             if path in known: continue
             try:
                 dev = InputDevice(path)
-                if dev.name == 'refragmented-virtual-input': dev.close(); continue
+                if dev.name in VIRTUAL_NAMES: dev.close(); continue
                 if is_keyboard(dev): keyboards[path] = dev
                 elif is_mouse(dev): mice[path] = dev
                 else: dev.close()
             except OSError: pass
+
+    def release_passthrough():
+        for code in list(passed_down): passthrough.write(e.EV_KEY, code, 0)
+        if passed_down: passthrough.syn()
+        passed_down.clear()
+
+    def update_keyboard_grabs():
+        if passthrough is None: return
+        want = game_focused and (block_mode == 'always' or captured)
+        if want:
+            for path, dev in list(keyboards.items()):
+                if path in grabbed_kbds: continue
+                try:
+                    # Wait until no key is held, so no press is left without its release.
+                    if dev.active_keys(): continue
+                    dev.grab(); grabbed_kbds.add(path)
+                except OSError: pass
+        elif grabbed_kbds:
+            release_passthrough()
+            for path in list(grabbed_kbds):
+                dev = keyboards.get(path)
+                if dev:
+                    try: dev.ungrab()
+                    except OSError: pass
+            grabbed_kbds.clear()
+
+    def pass_through(ev):
+        if ev.code in BLOCKED_CODES: return
+        passthrough.write(e.EV_KEY, ev.code, ev.value); passthrough.syn()
+        if ev.value: passed_down.add(ev.code)
+        else: passed_down.discard(ev.code)
 
     scan_devices()
     print('REFRAGMENTED_INPUT_READY', flush=True)
@@ -386,6 +434,7 @@ def main():
                 try:
                     for ev in dev.read():
                         if kind == 'kbd' and ev.type == e.EV_KEY:
+                            if path in grabbed_kbds: pass_through(ev)
                             if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT, e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL):
                                 name = 'shift' if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT) else 'ctrl'
                                 if ev.value: modifiers.add((name, ev.code))
@@ -422,7 +471,7 @@ def main():
                     try: dev.close()
                     except OSError: pass
                     if kind == 'kbd':
-                        keyboards.pop(path, None)
+                        keyboards.pop(path, None); grabbed_kbds.discard(path)
                         if not keyboards and captured: set_capture(False)
                     else:
                         mice.pop(path, None)
@@ -431,6 +480,7 @@ def main():
                             if not grabbed_mice and captured: set_capture(False)
 
             if now - last_heartbeat > 10.: break
+            update_keyboard_grabs()
 
             if captured and game_focused:
                 rem[0] = max(-0.12, min(0.12, rem[0] + dx * args.sensitivity * .003))
@@ -461,6 +511,11 @@ def main():
                 set_capture(False)
     finally:
         set_capture(False)
+        game_focused = False
+        update_keyboard_grabs()
+        if passthrough is not None:
+            try: passthrough.close()
+            except OSError: pass
         for dev in list(keyboards.values()) + list(mice.values()):
             try: dev.close()
             except OSError: pass
@@ -470,8 +525,9 @@ def main():
 if __name__ == '__main__':
     main()
 EOF
-    chown root:root "$worker_file"
-    chmod 0644 "$worker_file"
+    chown root:root "$worker_file.tmp"
+    chmod 0644 "$worker_file.tmp"
+    mv -f -- "$worker_file.tmp" "$worker_file"
 
     printf '%s\n' 'KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="refragmented-input", OPTIONS+="static_node=uinput"' > "$rule"
     chmod 0644 "$rule"
@@ -536,7 +592,7 @@ do_uninstall() {
     if getent group "$account" >/dev/null; then
         groupdel "$account" || echo "Warning: could not remove the '$account' group." >&2
     fi
-    rm -f -- "$worker_file" "$rule" "$module" "$sudoers_file" "$legacy_sudoers_file"
+    rm -f -- "$worker_file" "$worker_file.tmp" "$rule" "$module" "$sudoers_file" "$legacy_sudoers_file"
     if [ -d "$worker_dir" ]; then
         rmdir "$worker_dir" || true
     fi

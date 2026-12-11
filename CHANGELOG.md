@@ -2,6 +2,39 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.4] - real-key blocking
+
+**Wayland users:** this release uses worker version 4.4. Run `python3 refragmented-linux.py --reinstall-worker` once; the companion offers it at launch.
+
+### Added
+- **`--block-real-keys {off,mouselook,always}`** stops your physical `I J K L X Z F M` presses from reaching the game, while the helper's own presses of those keys still work. `mouselook` blocks them only while mouse look is on, so chat typing still works with mouse look off; `always` blocks them whenever the game window has focus. It's off by default, saved with `--save-defaults`, and kept in shortcuts made with `--create-shortcuts`. Other keys, mouse buttons, and controllers are never blocked.
+  - **X11:** passive key grabs on the game window only, so other programs never lose those keys. The helper lifts a key's grab for the moment it presses that key itself. Tested under Xvfb with a window that records the keys it receives (real presses blocked, other keys passed through, the helper's own presses delivered, everything back to normal after exit) and against the real game window, where camera taps still ran at about 15 per second.
+  - **Wayland:** while blocking is active, the worker grabs the keyboard and passes every other key on through a separate virtual keyboard. It grabs only once no key is held and releases any passed-on keys when it lets go, so no key gets stuck. Tested with the worker's fake-device tests.
+- The startup message says when real keys are being blocked.
+
+### Changed
+- The worker's security notice now describes what changes when `--block-real-keys` is used.
+
+## [Patch 4.3] - review and cleanup
+
+No worker reinstall is needed: the worker program is unchanged from Patch 4.2 (version 4.2).
+
+### Changed
+- `--clear-defaults` now keeps your key bindings and only forgets the saved runner, prefix and control settings. `--reset-bindings` resets bindings, and `--cleanup` still removes everything.
+- `--show-defaults` no longer prints the raw bindings data; it points to `--show-bindings` instead.
+- `--non-interactive` now appears with the other launch options in `--help`.
+- The README was proofread and reorganized: there's a table of contents, the Wayland worker has one section instead of being spread over three, repeated explanations (.NET, terminal rules, reinstall notes, examples) appear once, and outdated wording was corrected. It is about a quarter shorter.
+
+### Fixed
+- Pressing Ctrl+C at a prompt (choosing a runner, the save question, the sudo password, `--cleanup`) now exits quietly with "Cancelled." instead of a Python traceback.
+- X11: mouse-button events still queued when mouse look turned off are now discarded, so they can't count as a held button the next time mouse look turns on.
+- The installation check no longer stops with an error if a folder inside the game directory can't be inspected.
+- `wayland-worker.sh` writes the worker to a temporary file and then moves it into place, so a failed or interrupted install never leaves a half-written worker.
+- `wayland-worker.sh` help and security notice: the `--reinstall` description is clearer, and the notice now mentions remappable mouse look and that controllers are never opened.
+
+### Tests
+- New tests check that `--clear-defaults` keeps key bindings and that `--show-defaults` points to `--show-bindings`. The bindings were tested again against the real game window under X11, along with the defaults.
+
 ## [Patch 4.2] - remappable controls
 
 ### Added
