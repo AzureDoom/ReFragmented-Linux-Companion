@@ -2,6 +2,23 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.6] - settings are remembered
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4.
+
+### Added
+- **Command-line settings are remembered.** When the helper exits (the game closes, or Ctrl+C), every control, runner and prefix option you typed (`--sensitivity`, `--invert-y`, `--scroll-zoom`, `--scroll-step`, `--block-real-keys`, `--title`, `--backend`, `--runner`, `--proton-path`, `--steam-path`, `--wine-prefix`, `--install-dir`) is written to `config.json`, replacing the previous value, and the terminal lists what was saved. Later runs use them until you give a new value.
+  - Only options you actually typed are saved, never detected values or built-in defaults.
+  - Launch options (`--no-launch`, `--check-only`, `--no-auto-exit`, `--non-interactive`) are never saved, and `--check-only` runs save nothing.
+  - Nothing is saved if the run ends with an error, so a setting that didn't work isn't kept.
+  - The file is written atomically with mode 0600, and all other saved values and key bindings are kept.
+  - `--cleanup` still removes `config.json` along with everything else; `--clear-defaults` still forgets the saved settings.
+
+### Changed
+- Closing the terminal or stopping the helper with `kill` now works like Ctrl+C: input is released cleanly and your settings are remembered.
+- A scroll speed changed in game with Shift/Ctrl+F9 is now saved even if you haven't saved defaults yet, and it wins over a `--scroll-step` typed for the same run.
+- `--help` explains what is remembered, and each option group says whether its options are saved.
+
 ## [Patch 4.5] - clearer messages, help, and test docs
 
 No worker reinstall is needed: the worker is unchanged from Patch 4.4.

@@ -549,20 +549,55 @@ def config_payload(settings: Settings, runner: Runner | None, prefix: Path) -> d
     }
 
 
-def update_saved_setting(key: str, value: object, config_path: Path = CONFIG_PATH) -> bool:
-    """Change one value in an existing config.json, keeping every other key as it is."""
-    if not is_file(config_path):
-        return False
+def update_saved_settings(changes: dict, config_path: Path = CONFIG_PATH) -> bool:
+    """Write these values into config.json (creating it if needed), keeping every other key as it is."""
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        data = json.loads(config_path.read_text(encoding="utf-8")) if is_file(config_path) else {}
         if not isinstance(data, dict):
             raise ValueError("not a JSON object")
-        data[key] = value
+        data.setdefault("version", CONFIG_VERSION)
+        data.update(changes)
         atomic_write_text(config_path, json.dumps(data, indent=2) + "\n", mode=0o600)
     except (OSError, ValueError) as exc:
-        warn(f"could not save {key} to {config_path}: {exc}")
+        warn(f"could not save {', '.join(changes)} to {config_path}: {exc}")
         return False
     return True
+
+
+def update_saved_setting(key: str, value: object, config_path: Path = CONFIG_PATH) -> bool:
+    return update_saved_settings({key: value}, config_path)
+
+
+# Settings given on the command line are remembered when the helper exits (see
+# remembered_settings). Launch-only options (--no-launch, --check-only, --no-auto-exit,
+# --non-interactive) and the one-shot actions are never saved.
+REMEMBERED_OPTIONS = ("sensitivity", "invert_y", "scroll_zoom", "scroll_step", "block_real_keys", "title",
+                      "backend", "runner", "proton_path", "steam_path", "wine_prefix", "install_dir")
+scroll_step_changed_in_game = False  # set when Shift/Ctrl+F9 saved a newer value during this run
+
+
+def remembered_settings(args: argparse.Namespace, settings: Settings, runner: Runner | None,
+                        prefix: Path) -> dict:
+    """The config.json values for the options the user gave on the command line."""
+    given = {name for name in REMEMBERED_OPTIONS if getattr(args, name, None) is not None}
+    payload = config_payload(settings, runner, prefix)
+    changes: dict = {}
+    for name in ("sensitivity", "invert_y", "scroll_zoom", "scroll_step", "block_real_keys", "title",
+                 "backend", "steam_path", "install_dir", "wine_prefix"):
+        if name in given:
+            changes[name] = payload[name]
+    if given & {"runner", "proton_path"} and runner is not None:
+        for name in ("runner", "runner_name", "runner_kind", "proton_path"):
+            changes[name] = payload[name]
+    return changes
+
+
+def remember_settings(changes: dict) -> None:
+    """Save the command-line settings at exit; a scroll speed changed in game wins over --scroll-step."""
+    if scroll_step_changed_in_game:
+        changes.pop("scroll_step", None)
+    if changes and update_saved_settings(changes):
+        print(f"Remembered for next time in {CONFIG_PATH}: {', '.join(sorted(changes))}.", flush=True)
 
 
 def adjust_scroll_step(step: float, faster: bool) -> float:
@@ -572,11 +607,12 @@ def adjust_scroll_step(step: float, faster: bool) -> float:
 
 def save_scroll_step(step: float) -> None:
     """Remember a scroll speed changed with Shift+F9 / Ctrl+F9."""
+    global scroll_step_changed_in_game
     if update_saved_setting("scroll_step", step):
+        scroll_step_changed_in_game = True
         print(f"Scroll speed: {step:g} (saved)", flush=True)
     else:
-        print(f"Scroll speed: {step:g} (not saved: no saved defaults yet; run with "
-              f"--save-defaults --scroll-step {step:g} to keep it)", flush=True)
+        print(f"Scroll speed: {step:g} (not saved)", flush=True)
 
 
 def scroll_notch_hold(settings_sensitivity: float, step: float) -> float:
@@ -2078,7 +2114,8 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     # Ctrl+C sets a flag instead of interrupting an X request halfway, which would leave the
     # connection unusable for the cleanup below (releasing keys, grabs and the pointer).
     stop_requested = threading.Event()
-    previous_sigint = signal.signal(signal.SIGINT, lambda *_: stop_requested.set())
+    stop_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # Ctrl+C, kill, closing the terminal
+    previous_handlers = {sig: signal.signal(sig, lambda *_: stop_requested.set()) for sig in stop_signals}
     try:
         while not stop_requested.is_set():
             if ctx.exited.is_set():
@@ -2207,7 +2244,8 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        signal.signal(signal.SIGINT, previous_sigint)
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
         release()
         set_block(None)
         d.ungrab_pointer(X.CurrentTime)
@@ -2456,8 +2494,13 @@ an installed input worker on Wayland (wayland-worker.sh).
 
 With no options it finds your runner and prefix (asking if there are several),
 offers to save them, checks the installation, starts the launcher, and runs the
-input helper until the game's prefix closes. Values you saved with
---save-defaults are used unless you give an option to override them.
+input helper until the game's prefix closes.
+
+Settings are remembered: the controls, runner and prefix options you give
+(--sensitivity, --block-real-keys, --wine-prefix, ...) are saved to config.json
+when the helper exits, and used on later runs until you give a new value. Launch
+options (--no-launch, --check-only, --no-auto-exit, --non-interactive) are never
+saved. --clear-defaults forgets the saved settings; --cleanup removes everything.
 
 In game (defaults; see --show-bindings and --bind to change them):
   F8                  mouse look on/off (mouse moves the camera through I/J/K/L)
@@ -2473,7 +2516,7 @@ examples:
   %(prog)s --runner proton --save-defaults        use (and remember) a Proton build
   %(prog)s --wine-prefix ~/.proton-refragmented --check-only
   %(prog)s --sensitivity 1.5 --scroll-zoom --scroll-step 1.25
-  %(prog)s --block-real-keys mouselook --save-defaults
+  %(prog)s --block-real-keys mouselook             remembered for the next runs too
   %(prog)s --bind triangle=q,mouse_back           Triangle on Q and the back side button
   %(prog)s --reset-bindings                       all controls back to the defaults
   %(prog)s --create-shortcuts --desktop-icon      menu entry, desktop icon, Steam shortcut
@@ -2493,7 +2536,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=HELP_DESCRIPTION, epilog=HELP_EPILOG,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     controls = p.add_argument_group(
-        "controls", "How the mouse and keys behave in game. Each overrides the saved default for this run.")
+        "controls", "How the mouse and keys behave in game. Each one is remembered for later runs.")
     controls.add_argument("--sensitivity", type=positive_float(MAX_SENSITIVITY), default=None, metavar="FLOAT",
                           help=f"Mouse-look sensitivity, above 0 and at most {MAX_SENSITIVITY:g} "
                                f"(default {DEFAULT_SENSITIVITY:g})")
@@ -2518,7 +2561,8 @@ def build_parser() -> argparse.ArgumentParser:
                                "evdev uses the Wayland input worker")
 
     game = p.add_argument_group(
-        "runner and prefix", "Which Wine or Proton build runs the game, and where it is installed.")
+        "runner and prefix",
+        "Which Wine or Proton build runs the game, and where it is installed. Each one is remembered for later runs.")
     game.add_argument("--runner", default=None, metavar="SPEC",
                       help="auto, wine, proton, a name from --list-runners (e.g. GE-Proton9-27), or a path "
                            "to a wine binary, proton script or runner folder. wine/proton prefer your saved "
@@ -2537,8 +2581,8 @@ def build_parser() -> argparse.ArgumentParser:
     defaults = p.add_argument_group(
         "saved defaults", f"Stored in {CONFIG_PATH}.")
     defaults.add_argument("--save-defaults", "--save-config", dest="save_defaults", action="store_true",
-                          help="Save the resolved runner, prefix, backend and control settings as defaults, "
-                               "then continue")
+                          help="Save everything now, including detected values you didn't type "
+                               "(runner, prefix, backend, controls), then continue")
     defaults.add_argument("--show-defaults", action="store_true", help="Print the saved defaults and exit")
     defaults.add_argument("--clear-defaults", action="store_true",
                           help="Forget the saved defaults (key bindings are kept) and exit")
@@ -2555,7 +2599,7 @@ def build_parser() -> argparse.ArgumentParser:
     keys_group.add_argument("--show-bindings", action="store_true",
                             help="Show the bindings, blocked keys and every available input, then exit")
 
-    run = p.add_argument_group("launch", "What happens when the companion runs.")
+    run = p.add_argument_group("launch", "What happens on this run only; these are never saved.")
     run.add_argument("--non-interactive", action="store_true",
                      help="Never prompt: pick the first detected runner/prefix and skip the save prompt")
     run.add_argument("--no-launch", action="store_true",
@@ -2769,10 +2813,25 @@ def main(argv: list[str] | None = None) -> int:
         matcher=PrefixMatcher.for_prefix(prefix, compat_data_dir, install),
     )
     session_type = detect_session()
-    if resolve_backend(settings.backend) == "evdev":
-        run_evdev(ctx, settings, interactive)
-    else:
-        run_x11(ctx, settings, session_type)
+    remembered = remembered_settings(args, settings, runner, prefix)
+
+    def stop_like_ctrl_c(*_args) -> None:
+        raise KeyboardInterrupt
+
+    # Closing the terminal or 'kill' stops the helper like Ctrl+C: input is released and the
+    # settings are remembered.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop_like_ctrl_c)
+    try:
+        if resolve_backend(settings.backend) == "evdev":
+            run_evdev(ctx, settings, interactive)
+        else:
+            run_x11(ctx, settings, session_type)
+    except ToolError:
+        if remembered:
+            print("Command-line settings were not remembered because of the error below.", file=sys.stderr)
+        raise
+    remember_settings(remembered)
     return 0
 
 

@@ -28,7 +28,7 @@ It never modifies the game's files, and it does not distribute the game or its a
 - **Locked to the game:** the game window is found from `Re-Fragment.exe` (by window class, process ID, and your Wine/Proton prefix), so title changes between patches don't matter. The mouse is released automatically when the game loses focus or exits.
 - **Wayland support** through a separately authorized, focus-locked evdev/uinput worker, with an optional scoped passwordless launch.
 - **Runner and prefix discovery:** System Wine, Valve Proton, Proton-GE, Lutris, Bottles, and Heroic runners (newest Proton-GE first), and any prefix that contains the game. When several are found, you pick from a numbered list.
-- **Saved defaults** in `~/.config/refragmented-linux/config.json`, offered on the first run.
+- **Remembers your settings** in `~/.config/refragmented-linux/config.json`: options you type are kept for the next run, and the first run offers to save everything it detected.
 - **Shortcuts:** an application menu entry and a Steam non-Steam game shortcut, with a launcher wrapper that opens a terminal only when it needs one.
 - **Installation checks** with setup commands tailored to your runner, automatic exit when the game's prefix closes, and a full `--cleanup`.
 
@@ -105,7 +105,7 @@ The helper drives the game through eight keys: `I`/`J`/`K`/`L` for the camera an
 | `always` | Whenever the game window has focus |
 
 ```bash
-python3 refragmented-linux.py --block-real-keys mouselook --save-defaults   # remember it
+python3 refragmented-linux.py --block-real-keys mouselook    # remembered for the next runs too
 ```
 
 `mouselook` is a good choice if you type in the game's chat: turn mouse look off and those letters work again. Blocking applies only to the game window, so other programs are never affected, and it ends as soon as the helper stops.
@@ -147,7 +147,17 @@ python3 refragmented-linux.py --reset-bindings                   # everything ba
 
 The first time you run the companion interactively, it shows the runner, prefix, and control settings it picked and asks **`Save this configuration as your default for future launches? [Y/n]:`**. Press Enter or `Y` to save.
 
-Later runs use the saved runner, prefix, Proton build, Steam path, backend, sensitivity, inversion, scroll, and key-blocking settings without asking. Command-line flags always override them for that run. To save or change them at any time, add `--save-defaults` (or `--save-config`):
+Later runs use the saved runner, prefix, Proton build, Steam path, backend, sensitivity, inversion, scroll, and key-blocking settings without asking.
+
+**Options you type are remembered.** When the helper exits (the game closes, or you press Ctrl+C), every control, runner, and prefix option you gave on the command line is written to `config.json`, replacing the old value, and the terminal lists what it saved. For example, after `python3 refragmented-linux.py --sensitivity 1.5 --block-real-keys mouselook`, plain `python3 refragmented-linux.py` uses both next time, until you run it with a different value. Details:
+
+- Only options you actually typed are saved; detected values and built-in defaults are not.
+- Launch options are never saved: `--no-launch`, `--check-only`, `--no-auto-exit`, and `--non-interactive`.
+- If the run stops with an error, nothing is saved, so a setting that didn't work isn't kept.
+- A scroll speed you change in game with Shift/Ctrl+F9 is saved right away and wins over a `--scroll-step` you typed for that run.
+- Options built into a shortcut with `--create-shortcuts` are passed on every launch, so they always apply when you start the game from that shortcut.
+
+To save everything at once, including what was detected (runner, prefix, backend), add `--save-defaults` (or `--save-config`):
 
 ```bash
 # Save Wine as your default runner and launch
@@ -160,7 +170,7 @@ python3 refragmented-linux.py \
     --scroll-zoom --save-defaults --check-only
 ```
 
-`--show-defaults` prints what is saved. `--clear-defaults` forgets it, so the save prompt returns on the next run; your key bindings are kept (use `--reset-bindings` for those). If a saved runner was uninstalled, the companion warns you and detects runners again. Config files from earlier releases still load.
+`--show-defaults` prints what is saved. `--clear-defaults` forgets it, so the save prompt returns on the next run; your key bindings are kept (use `--reset-bindings` for those). `--cleanup` removes `config.json` completely, along with everything else the toolkit created. If a saved runner was uninstalled, the companion warns you and detects runners again. Config files from earlier releases still load.
 
 ## Desktop and Steam shortcuts
 
@@ -309,6 +319,8 @@ Then reinstall the worker and log out of every session (or reboot), because runn
 
 ### `refragmented-linux.py`
 
+Options in the first twelve rows (`--sensitivity` to `--install-dir`) are remembered when the helper exits; see [Saved defaults](#saved-defaults).
+
 | Option | Description | Default |
 | --- | --- | --- |
 | `--sensitivity FLOAT` | Mouse sensitivity, greater than 0 and at most 100 | Saved, or `1.0` |
@@ -324,7 +336,7 @@ Then reinstall the worker and log out of every session (or reboot), because runn
 | `--wine-prefix PATH` | Wine prefix or Proton compatdata folder | Saved, detected, or `~/.wine-refragmented` |
 | `--install-dir PATH` | Game folder inside the prefix's `drive_c` | Saved, or `drive_c/Games/Re-Fragmented` |
 | `--list-runners` | List detected runners and exit | |
-| `--save-defaults` | Save the resolved settings as defaults (alias `--save-config`) | |
+| `--save-defaults` | Save everything now, including detected values (alias `--save-config`) | |
 | `--show-defaults` | Print the saved defaults and exit | |
 | `--clear-defaults` | Forget the saved defaults (key bindings are kept) and exit | |
 | `--bind ACTION=INPUT[,INPUT...]` | Change an action's inputs and save; repeatable | |
