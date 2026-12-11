@@ -1,5 +1,5 @@
 """Run with: HOME=<tmp> python3 tests/test_companion.py <path-to-refragmented-linux.py>"""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+import dataclasses, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 # Never touch the real user's files: everything lives under the throwaway HOME.
@@ -64,6 +64,29 @@ check("scroll: saved into existing config", rf.update_saved_setting("scroll_step
       and json.loads(cfgp.read_text()) == {"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.25})
 check("scroll: not saved without config", not rf.update_saved_setting("scroll_step", 2.0, HOME / "missing.json"))
 
+# --- camera taps ---
+t = rf.CameraTapper(); now = 0.0; trace = []
+pending = 0.001 + 1e-6  # a tiny nudge right
+for _ in range(20):
+    pending, key_, down_ = t.step(pending, "j", "l", now)
+    trace.append((round(now, 3), key_, down_)); pending = max(0.0, pending - 0.01); now += 0.01
+downs = [x for x in trace if x[2]]
+check("taps: tiny nudge still taps", downs and downs[0][1] == "l", trace)
+# each down phase lasts the full CAMERA_TAP_HALF, even when movement stops mid-press
+t = rf.CameraTapper(); _, k1, d1 = t.step(0.06, "j", "l", 0.0)
+_, k2, d2 = t.step(0.0, "j", "l", 0.01)
+_, k3, d3 = t.step(0.0, "j", "l", 0.031)
+check("taps: press finishes before stopping", (k1, d1, k2, d2) == ("l", True, "l", True) and not d3)
+t = rf.CameraTapper(); t.step(0.06, "j", "l", 0.0)
+_, k4, d4 = t.step(-0.06, "j", "l", 0.01)
+_, k5, d5 = t.step(-0.06, "j", "l", 0.031)
+check("taps: reversal waits for the press, then switches", (k4, d4) == ("l", True) and (k5, d5) == ("j", True), [(k4,d4),(k5,d5)])
+t = rf.CameraTapper(); pattern = []
+p_ = 1.0
+for i in range(12):
+    p_, k_, d_ = t.step(p_, "j", "l", i * 0.01); pattern.append(d_)
+check("taps: steady movement alternates 30 ms down / 30 ms up", pattern[:9] == [True]*3 + [False]*3 + [True]*3, pattern)
+
 # --- runners ---
 def mkexe(path, body="#!/bin/sh\nexit 0\n"):
     path.parent.mkdir(parents=True, exist_ok=True); path.write_text(body); path.chmod(0o755); return path
@@ -82,6 +105,15 @@ check("runners: proton picks newest GE first", r.name == "GE-Proton10-3", r.name
 check("runners: exact name", rf.resolve_runner("Proton 9.0", runners, False).name == "Proton 9.0")
 check("runners: ambiguous partial errors", raises(lambda: rf.resolve_runner("ge-proton", runners, False)))
 check("runners: unique partial ok", rf.resolve_runner("soda", runners, False).name == "Bottles (soda-7)")
+check("saved proton preferred for --runner proton",
+      rf.saved_runner_of_kind({"runner": "proton", "proton_path": str(steam / "compatibilitytools.d/GE-Proton9-27")}, "proton")
+      == steam / "compatibilitytools.d/GE-Proton9-27/proton")
+check("saved wine not used for --runner proton", rf.saved_runner_of_kind({"runner": str(steam / "compatibilitytools.d/GE-Proton9-27/proton")}, "wine") is None)
+wv = HOME / "worker.py"; wv.write_text((SCRIPT.parent / "wayland-worker.sh").read_text())
+orig_wp = rf.WORKER_PATH; rf.WORKER_PATH = wv
+check("worker version matches wayland-worker.sh", rf.installed_worker_version() == rf.WORKER_VERSION, rf.installed_worker_version())
+wv.write_text("no version here\n"); check("old worker has no version", rf.installed_worker_version() is None)
+rf.WORKER_PATH = orig_wp
 r = rf.resolve_runner(str(steam / "compatibilitytools.d/GE-Proton9-27"), runners, False)
 check("runners: folder path -> proton", r.kind == "proton" and r.executable.name == "proton")
 check("runners: missing path errors", raises(lambda: rf.resolve_runner("/nope/wine", runners, False)))
@@ -185,6 +217,8 @@ legacy = {"runner": "proton", "proton_path": str(steam / "compatibilitytools.d/G
 rf.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True); rf.CONFIG_PATH.write_text(json.dumps(legacy))
 r5 = cli("--check-only")
 check("cli: earlier-release config works", r5.returncode == 0 and "GE-Proton9-27" in r5.stdout, r5.stdout + r5.stderr)
+r5b = cli("--runner", "proton", "--check-only")
+check("cli: --runner proton keeps the saved build", "GE-Proton9-27" in r5b.stdout and "GE-Proton10-3" not in r5b.stdout, r5b.stdout + r5b.stderr)
 rf.CONFIG_PATH.unlink()
 r6 = cli("--list-runners")
 check("cli: list-runners", "GE-Proton10-3 [proton]" in r6.stdout, r6.stdout)
@@ -201,6 +235,45 @@ check("cli: create-shortcuts", r9.returncode == 0 and desktop.is_file() and rf.W
 r10 = cli("--remove-shortcuts")
 d5 = rf.load_shortcuts_vdf(ud / "shortcuts.vdf")["shortcuts"]
 check("cli: remove-shortcuts", r10.returncode == 0 and not desktop.exists() and not rf.WRAPPER_SCRIPT.exists() and len(d5) == 2, r10.stdout + r10.stderr)
+
+# --- key bindings ---
+B = rf.DEFAULT_BINDINGS
+check("bindings: defaults unchanged", B == {"capture": ("f8",), "scroll_mode": ("f9",), "circle": ("mouse_left",),
+      "cross": ("mouse_right", "space"), "square": ("mouse_middle",), "triangle": ("tab",)}, B)
+check("bindings: parse list", rf.parse_binding_inputs("triangle", "Q, mouse_back") == ("q", "mouse_back"))
+for act, txt in [("triangle", "m"), ("triangle", "f2"), ("circle", "f12"), ("cross", "enter"), ("circle", "w"), ("cross", "shift"), ("capture", "mouse_back"), ("capture", "none"),
+                 ("bogus", "q"), ("square", "nosuchkey"), ("square", "")]:
+    check(f"bindings: rejects {act}={txt}", raises(lambda: rf.parse_binding_inputs(act, txt), rf.BindingError))
+check("bindings: none unbinds a face button", rf.parse_binding_inputs("square", "none") == ())
+check("bindings: reserved keys not offered", not (rf.RESERVED_KEYS & {n for n in rf.INPUTS if n not in rf.RESERVED_KEYS}))
+check("bindings: duplicate across actions", raises(lambda: rf.check_binding_conflicts({**B, "triangle": ("space",)}), rf.BindingError))
+check("bindings: bad saved entry ignored", rf.load_bindings({"triangle": ["m"], "square": ["q"]}) == {**B, "square": ("q",)})
+check("bindings: conflicting saved -> defaults", rf.load_bindings({"triangle": ["f8"]}) == B)
+st = rf.Settings(install_dir=None, scroll_zoom=False, title=None, bindings={**B, "triangle": ("q", "mouse_back"), "square": ()},
+                 steam_path=None, invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0)
+wa = rf.worker_args(st)
+check("bindings: worker args carry only changed actions",
+      wa[wa.index("--bind"):] == ["--bind", "square=none", "--bind", "triangle=KEY_Q,BTN_SIDE"], wa)
+check("bindings: default worker args have no --bind", "--bind" not in rf.worker_args(dataclasses.replace(st, bindings=dict(B))))
+check("bindings: every input has an X11 and evdev name", all(isinstance(x, (str, tuple)) and c.startswith(("KEY_", "BTN_"))
+      for x, c in rf.INPUTS.values()))
+
+rb1 = cli("--bind", "triangle=q,mouse_back", "--bind", "square=none")
+saved_b = json.loads(rf.CONFIG_PATH.read_text()).get("bindings") if rf.CONFIG_PATH.exists() else None
+check("cli: --bind saves only changes", rb1.returncode == 0 and saved_b == {"triangle": ["q", "mouse_back"], "square": []}, rb1.stdout + rb1.stderr)
+check("cli: bindings-only config still counts as first run", "wine_prefix" not in rf.load_saved_config())
+rb2 = cli("--bind", "circle=j")
+check("cli: --bind reserved refused, nothing changed", rb2.returncode == 2 and "reserved" in rb2.stderr
+      and json.loads(rf.CONFIG_PATH.read_text())["bindings"] == saved_b, rb2.stderr)
+rb3 = cli("--bind", "circle=q")
+check("cli: --bind duplicate refused", rb3.returncode == 2 and "bound to both" in rb3.stderr, rb3.stderr)
+rb4 = cli("--show-bindings")
+check("cli: --show-bindings marks changes", "[default: tab]" in rb4.stdout and "Reserved" in rb4.stdout, rb4.stdout)
+rb5 = cli("--reset-bindings", "square")
+check("cli: reset one action", json.loads(rf.CONFIG_PATH.read_text())["bindings"] == {"triangle": ["q", "mouse_back"]}, rb5.stdout + rb5.stderr)
+rb6 = cli("--reset-bindings")
+check("cli: reset all removes bindings", rb6.returncode == 0 and "bindings" not in json.loads(rf.CONFIG_PATH.read_text()), rb6.stdout + rb6.stderr)
+rf.CONFIG_PATH.unlink()
 
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)
