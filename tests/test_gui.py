@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Tests for refragmented-gui.py, the optional settings window.
+
+The first part checks the settings logic without a window: loading config.json, validation and
+the slider limits, what Save writes, the matching command-line options, and how pressed keys map
+to input names. The second part opens the real window (it needs tkinter and an X server, such as
+Xvfb) and drives it: changing sliders, toggles and choices, remapping keys by pressing them and by
+picking them from the list, moving an input between actions, saving, reverting, the file checker,
+running command-line actions, and the confirmed cleanup. Without tkinter or a display the second
+part is skipped and says so.
+
+Everything runs inside a throwaway home folder, like the other test scripts.
+"""
+import argparse, importlib.util, json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                             epilog="Output: one PASS/FAIL line per check, then the failure count. "
+                                    "Exit status 0 when everything passes, 1 otherwise.\n\n"
+                                    "example:\n  Xvfb :1 -screen 0 1280x800x24 &\n"
+                                    "  DISPLAY=:1 python3 tests/test_gui.py")
+ap.add_argument("gui", nargs="?", default=str(HERE.parent / "refragmented-gui.py"),
+                help="path to refragmented-gui.py (default: the one next to the tests folder)")
+ARGS = ap.parse_args()
+
+if not str(Path.home()).startswith(tempfile.gettempdir()):
+    env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="rf-gui-test-home-"))
+    env.pop("XDG_CONFIG_HOME", None)
+    env.pop("XDG_DATA_HOME", None)
+    os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), ARGS.gui], env)
+
+GUI = Path(ARGS.gui).resolve()
+spec = importlib.util.spec_from_file_location("rfgui", GUI)
+g = importlib.util.module_from_spec(spec)
+sys.modules["rfgui"] = g
+spec.loader.exec_module(g)
+rf = g.load_companion()
+HOME = Path.home()
+failures = 0
+
+
+def check(name, cond, detail=""):
+    global failures
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
+    if not cond:
+        failures += 1
+
+
+def raises(fn, exc=g.ValidationError):
+    try:
+        fn()
+    except exc:
+        return True
+    return False
+
+
+def saved():
+    return json.loads(rf.CONFIG_PATH.read_text()) if rf.CONFIG_PATH.exists() else {}
+
+
+# --- settings logic (no window) ---
+check("companion loaded from next to the GUI", Path(rf.__file__).resolve() == GUI.parent / "refragmented-linux.py")
+v = g.values_from_config(rf, {})
+check("defaults: built-in values", v["sensitivity"] == rf.DEFAULT_SENSITIVITY and v["camera_keys"] == "hold"
+      and v["camera_feel"] == "follow" and not v["game_speed_enabled"] and v["runner"] == "auto"
+      and v["bindings"] == rf.DEFAULT_BINDINGS)
+r = g.slider_ranges(rf)
+check("sliders: limits come from the companion", r["game_camera_speed"][:2] == rf.GAME_CAMERA_SPEED_RANGE
+      and r["scroll_step"][1] == rf.MAX_SCROLL_STEP and r["sensitivity"][3] == rf.MAX_SENSITIVITY)
+check("validate: number in range", g.check_number(rf, "sensitivity", "2.345") == 2.35)
+for key, bad in (("sensitivity", "abc"), ("sensitivity", "0"), ("sensitivity", "101"), ("scroll_step", "11"),
+                 ("game_camera_speed", "0.1"), ("game_camera_speed", "3.5")):
+    check(f"validate: {key}={bad} refused", raises(lambda: g.check_number(rf, key, bad)))
+
+v.update(sensitivity="1.75", invert_y=True, camera_keys="tap", game_speed_enabled=True, game_camera_speed="1.5",
+         title="  Re-Fragment ", wine_prefix="~/pfx")
+ch = g.config_changes(rf, v)
+check("save: values converted", ch["sensitivity"] == 1.75 and ch["invert_y"] is True and ch["camera_keys"] == "tap"
+      and ch["game_camera_speed"] == 1.5 and ch["title"] == "Re-Fragment" and ch["wine_prefix"] == str(HOME / "pfx"))
+check("save: empty paths and automatic runner remove keys", ch["install_dir"] is None and ch["runner"] is None
+      and ch["proton_path"] is None)
+v2 = dict(v, game_speed_enabled=False)
+check("save: game speed off removes it", g.config_changes(rf, v2)["game_camera_speed"] is None)
+check("save: bad choice refused", raises(lambda: g.config_changes(rf, dict(v, camera_feel="wobbly"))))
+check("save: conflicting bindings refused", raises(lambda: g.config_changes(
+    rf, dict(v, bindings=dict(rf.DEFAULT_BINDINGS, triangle=("space",))))))
+check("save: reserved key refused", raises(lambda: g.config_changes(
+    rf, dict(v, bindings=dict(rf.DEFAULT_BINDINGS, triangle=("w",))))))
+check("save: runner kind kept", g.config_changes(rf, dict(v, runner="proton"))["runner"] == "proton")
+wine = HOME / "bin/wine"; wine.parent.mkdir(parents=True, exist_ok=True)
+wine.write_text("#!/bin/sh\nexit 0\n"); wine.chmod(0o755)
+ch = g.config_changes(rf, dict(v, runner=str(wine)))
+check("save: runner path stored like the command line", ch["runner"] == str(wine) and ch["runner_kind"] == "wine"
+      and ch["runner_name"])
+
+args = g.cli_args_for(v)
+parsed = rf.build_parser().parse_args(["--save-only"] + args)
+check("command line: same values", parsed.sensitivity == 1.75 and parsed.invert_y is True
+      and parsed.camera_keys == "tap" and parsed.game_camera_speed == 1.5 and parsed.title == "Re-Fragment")
+parsed = rf.build_parser().parse_args(["--save-only"] + g.cli_args_for(v2))
+check("command line: game speed off", parsed.game_camera_speed == rf.GAME_SPEED_OFF)
+bind = g.bind_args_for(rf, dict(rf.DEFAULT_BINDINGS, triangle=("r", "mouse_back"), square=()))
+check("command line: bindings", bind == ["--bind", "square=none", "--bind", "triangle=r,mouse_back"], bind)
+check("command line: default bindings reset", g.bind_args_for(rf, rf.DEFAULT_BINDINGS) == ["--reset-bindings"])
+
+# Save through the GUI's code, then read it back with the command line.
+g.save_values(rf, dict(v, bindings=dict(rf.DEFAULT_BINDINGS, triangle=("r",))))
+out = subprocess.run([sys.executable, rf.__file__, "--show-defaults"], capture_output=True, text=True).stdout
+check("round trip: the command line sees GUI settings", "sensitivity: 1.75" in out and "camera_keys: tap" in out
+      and "key bindings: changed" in out, out)
+check("round trip: config stays private", (rf.CONFIG_PATH.stat().st_mode & 0o777) == 0o600)
+back = g.values_from_config(rf, rf.load_saved_config())
+check("round trip: loads what it saved", g.comparable(back) == g.comparable(
+    dict(v, sensitivity=1.75, game_camera_speed=1.5, title="Re-Fragment", wine_prefix=str(HOME / "pfx"),
+         bindings=dict(rf.DEFAULT_BINDINGS, triangle=("r",)))), (g.comparable(back)))
+subprocess.run([sys.executable, rf.__file__, "--save-only", "--game-camera-speed", "off", "--camera-keys", "hold"],
+               capture_output=True)
+back = g.values_from_config(rf, rf.load_saved_config())
+check("round trip: GUI sees command-line changes", not back["game_speed_enabled"] and back["camera_keys"] == "hold")
+legacy = g.values_from_config(rf, {"runner": "proton", "proton_path": "/x/GE-Proton9-27"})
+check("older config: Proton build folder shown", legacy["runner"] == "/x/GE-Proton9-27")
+
+for keysym, want in (("r", "r"), ("R", "r"), ("F5", "f5"), ("Prior", "pageup"), ("KP_7", "kp7"), ("space", "space"),
+                     ("bracketleft", "bracketleft"), ("Alt_R", "alt_r")):
+    check(f"keys: {keysym} -> {want}", g.input_for_key(rf, keysym)[0] == want, g.input_for_key(rf, keysym))
+for keysym, why in (("w", "used by the game"), ("Return", "used by the game"), ("Shift_L", "Shift and Ctrl"),
+                    ("Escape", "never"), ("KP_Home", "Num Lock"), ("Menu", "isn't one")):
+    name, msg = g.input_for_key(rf, keysym)
+    check(f"keys: {keysym} refused", name is None and why in msg, msg)
+_keys, buttons = g.tk_input_names(rf)
+check("keys: mouse buttons", buttons == {1: "mouse_left", 2: "mouse_middle", 3: "mouse_right", 8: "mouse_back",
+                                          9: "mouse_forward"})
+term = g.in_terminal(["xterm", "-e"], ["python3", "/a b/c.py", "--x"])
+check("terminal: command quoted and kept open", term[:3] == ["xterm", "-e", "bash"] and "'/a b/c.py'" in term[-1]
+      and "read -r" in term[-1])
+
+# Light/dark detection, with fake desktop answers.
+def fake_run(answers):
+    return lambda cmd, timeout=3: next((out for key, out in answers.items() if key in " ".join(cmd)), "")
+g.shutil.which = (lambda real: (lambda name, path=None: "/usr/bin/" + name if name in ("gdbus", "gsettings")
+                                else real(name, path=path)))(g.shutil.which)
+check("theme: portal dark", g.detect_dark_mode({}, HOME, fake_run({"portal": "(<<uint32 1>>,)"})) is True)
+check("theme: portal light", g.detect_dark_mode({}, HOME, fake_run({"portal": "(<<uint32 2>>,)"})) is False)
+check("theme: portal no preference falls back to GNOME setting",
+      g.detect_dark_mode({"XDG_CURRENT_DESKTOP": "GNOME"}, HOME,
+                         fake_run({"portal": "(<<uint32 0>>,)", "color-scheme": "'prefer-dark'"})) is True)
+cos = HOME / "cosmic-home/.config/cosmic/com.system76.CosmicTheme.Mode/v1"
+cos.mkdir(parents=True)
+(cos / "is_dark").write_text("true")
+check("theme: COSMIC setting", g.detect_dark_mode({"XDG_CURRENT_DESKTOP": "COSMIC"}, HOME / "cosmic-home",
+                                                  fake_run({})) is True)
+kde = HOME / "kde-home/.config"
+kde.mkdir(parents=True)
+(kde / "kdeglobals").write_text("[General]\nColorScheme=Vapor\n\n[Colors:Window]\nBackgroundNormal=35,38,41\n")
+check("theme: KDE colours (dark window background)",
+      g.detect_dark_mode({"XDG_CURRENT_DESKTOP": "KDE"}, HOME / "kde-home", fake_run({})) is True)
+(kde / "kdeglobals").write_text("[Colors:Window]\nBackgroundNormal=239,240,241\n")
+check("theme: KDE colours (light)", g.detect_dark_mode({"XDG_CURRENT_DESKTOP": "KDE"}, HOME / "kde-home",
+                                                       fake_run({})) is False)
+check("theme: GTK_THEME", g.detect_dark_mode({"GTK_THEME": "Adwaita:dark"}, HOME, fake_run({})) is True)
+check("theme: light when nothing is known", g.detect_dark_mode({}, HOME / "nowhere", fake_run({})) is False)
+check("theme: forced choices", g.palette_for("dark") == g.DARK and g.palette_for("light") == g.LIGHT)
+g.shutil.which = __import__("shutil").which
+
+# --- the window ---
+tk_ok = importlib.util.find_spec("tkinter") is not None
+if not tk_ok or not os.environ.get("DISPLAY"):
+    print("SKIP window tests: " + ("tkinter is not installed" if not tk_ok else "no DISPLAY (run under Xvfb)"))
+else:
+    tkinter = importlib.import_module("tkinter")
+    from tkinter import messagebox
+    os.environ["REFRAGMENTED_GUI_TEST"] = "1"
+    answers = []
+    messagebox.askyesno = lambda *a, **k: answers.append(a) or True
+    messagebox.showerror = lambda *a, **k: answers.append(("error",) + a)
+    messagebox.showinfo = lambda *a, **k: answers.append(("info",) + a)
+    messagebox.askyesnocancel = lambda *a, **k: True
+    rf.CONFIG_PATH.unlink()
+    app = g.run_gui(rf, Path(rf.__file__))
+    root = app.root
+
+    def settle(seconds=0.2):
+        end = time.time() + seconds
+        while time.time() < end:
+            root.update()
+            time.sleep(0.02)
+
+    def wait_cli(timeout=30):
+        end = time.time() + timeout
+        while time.time() < end and (app.proc is None or app.proc.poll() is None or not app.output.empty()):
+            settle(0.1)
+        settle(0.3)
+
+    settle()
+    check("window: opens with defaults, nothing to save", not app.dirty and "Saved" in app.status.cget("text")
+          and app.save_button.instate(["disabled"]))
+    check("window: five tabs", [app.notebook.tab(t, "text").strip() for t in app.notebook.tabs()]
+          == ["Controls", "Key remapping", "Game & runner", "Checks", "Shortcuts & tools"])
+    sf = app.notebook.nametowidget(app.notebook.tabs()[0])
+    sf.canvas.yview_moveto(1.0)
+    settle()
+    check("window: controls tab scrolls on small screens", sf.canvas.yview()[0] > 0, sf.canvas.yview())
+    app.vars["sensitivity"].set("2.50")
+    settle()
+    check("slider: follows the typed value", abs(app.sliders["sensitivity"].controls[1].get() - 2.5) < 0.01 and app.dirty
+          and "Unsaved" in app.status.cget("text"))
+    app.vars["sensitivity"].set("abc")
+    settle()
+    check("validation: bad value blocks saving", app.save_button.instate(["disabled"])
+          and "not a number" in app.status.cget("text"))
+    app.vars["sensitivity"].set("50")
+    settle()
+    check("validation: typed value past the slider allowed", app.save_button.instate(["!disabled"]))
+    app.vars["sensitivity"].set("2.5")
+    check("game speed: slider off until enabled", app.game_speed_row.controls[1].instate(["disabled"]))
+    app.vars["game_speed_enabled"].set(True)
+    settle()
+    check("game speed: enabling turns the slider on", app.game_speed_row.controls[1].instate(["!disabled"]))
+    app.game_speed_row.controls[1].set(2.0)
+    settle()
+    check("slider: moving it updates the value", app.vars["game_camera_speed"].get() == "2.00",
+          app.vars["game_camera_speed"].get())
+    app.vars["invert_y"].set(True)
+    app.vars["camera_feel"].set("stick")
+    app.vars["block_real_keys"].set("mouselook")
+    settle()
+    check("command line shown for the same settings", "--save-only" in app.cli_label.cget("text")
+          and "--camera-feel stick" in app.cli_label.cget("text"))
+
+    # Key remapping: press a key in the capture window.
+    app.capture_input("triangle")
+    settle()
+    app.capture_window.event_generate("<KeyPress>", keysym="w")
+    settle()
+    check("remap: reserved key refused", app.capture_window.winfo_exists() and app.bindings["triangle"] == ("tab",))
+    app.capture_window.event_generate("<KeyPress>", keysym="g")
+    settle()
+    check("remap: pressed key added", app.bindings["triangle"] == ("tab", "g"), app.bindings["triangle"])
+    app.capture_input("square")
+    settle()
+    pad = app.capture_window.pad
+    pad.event_generate("<ButtonPress-3>", x=5, y=5)
+    settle()
+    check("remap: clicked mouse button moved from cross after asking", app.bindings["square"] == ("mouse_middle", "mouse_right")
+          and app.bindings["cross"] == ("space",) and any("Move it" in str(a) for a in answers), app.bindings)
+    app.capture_input("capture")
+    settle()
+    combo = app.capture_window.pick_box
+    check("remap: list for keys only offers keys", not any("mouse" in x for x in combo.cget("values")))
+    combo.current(list(combo.cget("values")).index("F7  (f7)"))
+    combo.event_generate("<<ComboboxSelected>>")
+    app.capture_window.pick_add.invoke()
+    settle()
+    check("remap: picked from the list", app.bindings["capture"] == ("f8", "f7"), app.bindings["capture"])
+    app.remove_input("capture", "f8")
+    app.remove_input("capture", "f7")
+    check("remap: last key of a toggle can't be removed", app.bindings["capture"] == ("f7",)
+          and any("needs at least one key" in str(a) for a in answers))
+    app.remove_input("square", "mouse_middle")
+    app.remove_input("square", "mouse_right")
+    check("remap: a face button can be unbound", app.bindings["square"] == ())
+    check("save: Ctrl+S / Save writes config.json", app.save())
+    data = saved()
+    check("save: everything written", data.get("sensitivity") == 2.5 and data.get("invert_y") is True
+          and data.get("camera_feel") == "stick" and data.get("block_real_keys") == "mouselook"
+          and data.get("game_camera_speed") == 2.0
+          and data.get("bindings") == {"capture": ["f7"], "cross": ["space"], "square": [], "triangle": ["tab", "g"]},
+          data)
+    check("save: window clean afterwards", not app.dirty and app.save_button.instate(["disabled"]))
+    out = subprocess.run([sys.executable, rf.__file__, "--show-bindings"], capture_output=True, text=True).stdout
+    check("save: command line sees the bindings", "triangle     tab, g" in out and "square       (none)" in out, out)
+
+    app.vars["scroll_step"].set("3.00")
+    app.revert()
+    settle()
+    check("revert: back to saved", app.vars["scroll_step"].get() == "1.00" and not app.dirty)
+
+    # Runner and paths
+    labels = list(app.runner_values)
+    check("runner: choices include automatic and kinds", labels[:3] == ["Automatic (best match)", "Wine (best found)",
+                                                                        "Proton (best found)"])
+    app.vars["runner_label"].set("Wine (best found)")
+    app.vars["wine_prefix"].set(str(HOME / "my-prefix"))
+    app.save()
+    check("runner: saved", saved().get("runner") == "wine" and saved().get("wine_prefix") == str(HOME / "my-prefix"))
+
+    # File checker
+    app.check_files()
+    settle()
+    groups = [app.tree.item(i, "text") for i in app.tree.get_children()]
+    check("checks: grouped into files, X11 and Wayland", groups == list(rf.CHECK_GROUPS), groups)
+    rows = {app.tree.item(i, "text"): app.tree.item(i, "values") for grp in app.tree.get_children()
+            for i in app.tree.get_children(grp)}
+    check("checks: table filled", "Saved settings" in rows and "Game launcher" in rows and "python-xlib" in rows
+          and "python3-evdev" in rows, sorted(rows))
+    check("checks: the unused backend is marked, not failed", "Miss" in rows.get("/dev/uinput", ("",))[0]
+          or "OK" in rows.get("/dev/uinput", ("",))[0], rows.get("/dev/uinput"))
+    check("files: first problem selected and shown", app.tree.selection() and ":" in app.detail.cget("text"))
+    check("files: summary", "problem(s)" in app.summary.cget("text"))
+
+    # Command-line actions run as the command line, output in the pane.
+    app.run_cli(["--show-defaults"])
+    wait_cli()
+    text = app.console.get("1.0", "end")
+    check("tools: command output shown", "$ python3 refragmented-linux.py --show-defaults" in text
+          and "camera_feel: stick" in text and "exit status 0" in text, text[-600:])
+    app.vars["sensitivity"].set("4.00")
+    settle()
+    app.run_cli(["--save-only", "--scroll-step", "2"])
+    wait_cli()
+    check("tools: unsaved edits kept after a command", app.vars["sensitivity"].get() == "4.00")
+    app.revert()
+    settle()
+    check("tools: command-line change picked up", app.vars["scroll_step"].get() == "2.00")
+    app.vars["game_speed_enabled"].set(False)
+    app.save()
+    check("save: game speed off removes it from config.json", "game_camera_speed" not in saved())
+
+    # Launch: in a terminal app when there is one, otherwise detached, following its new log here.
+    rf.WRAPPER_LOG.parent.mkdir(parents=True, exist_ok=True)
+    rf.WRAPPER_LOG.write_text("previous run, not shown\n")
+    stub = HOME / "stub.py"
+    stub.write_text("import os, sys\nfrom pathlib import Path\nlog = Path(sys.argv[1]); tmp = log.with_suffix('.tmp')\n"
+                    "tmp.write_text('helper started ' + str(sys.argv[2:]) + ' ' + os.environ.get('REFRAGMENTED_LOG_ONLY', '')"
+                    " + '\\n')\nos.replace(tmp, log)\n")
+    app.companion_cmd = lambda args: [sys.executable, str(stub), str(rf.WRAPPER_LOG)] + args
+    g.find_terminal = lambda: None
+    app.launch()
+    end = time.time() + 10
+    while time.time() < end and "helper started" not in app.console.get("1.0", "end"):
+        settle(0.1)
+    text = app.console.get("1.0", "end")
+    check("launch: without a terminal app, its new log is followed", "helper started ['--non-interactive'] 1" in text
+          and "previous run" not in text, text[-300:])
+    app.tail = None
+    record = HOME / "term-args"
+    fake_term = HOME / "bin/fake-term"
+    fake_term.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {record}\n"); fake_term.chmod(0o755)
+    g.find_terminal = lambda: [str(fake_term), "-e"]
+    app.launch()
+    end = time.time() + 10
+    while time.time() < end and not record.exists():
+        settle(0.1)
+    settle(0.3)
+    got = record.read_text() if record.exists() else ""
+    check("launch: opens the helper in a terminal app", "bash" in got and "stub.py" in got and "read -r" in got, got)
+
+    del app.companion_cmd  # back to the real companion
+
+    # Logs switch
+    app.vars["logs"].set(False)
+    app.save()
+    check("logs: off saved as --no-logs does", saved().get("logs") is False)
+    check("logs: command line shown", "--no-logs" in app.cli_label.cget("text"))
+    app.vars["logs"].set(True)
+    app.save()
+    check("logs: on removes the key", "logs" not in saved())
+
+    # Shortcuts, one at a time
+    (HOME / "Desktop").mkdir(exist_ok=True)
+    state, create, remove = app.shortcut_rows["settings-desktop"]
+    check("shortcuts: listed, none created", set(app.shortcut_rows) == set(rf.SHORTCUT_TARGETS)
+          and "not created" in state.cget("text") and remove.instate(["disabled"]))
+    app.create_shortcut("settings-desktop")
+    wait_cli()
+    check("shortcuts: one created", (HOME / "Desktop/refragmented-linux-settings.desktop").is_file()
+          and "created" in state.cget("text") and remove.instate(["!disabled"])
+          and not rf.DESKTOP_FILE.exists(), state.cget("text"))
+    remove.invoke()
+    wait_cli()
+    check("shortcuts: removed again", not (HOME / "Desktop/refragmented-linux-settings.desktop").exists()
+          and "not created" in state.cget("text"))
+
+    # Theme: switching restyles the window and keeps unsaved edits.
+    app.vars["sensitivity"].set("3.25")
+    settle()
+    app.theme.set("light")
+    app.apply_theme()
+    settle()
+    check("theme: light palette applied", g.COLORS["bg"] == g.LIGHT["bg"] and app.root.cget("bg") == g.LIGHT["bg"])
+    check("theme: unsaved edits kept", app.vars["sensitivity"].get() == "3.25" and app.dirty)
+    check("theme: choice saved for next time", saved().get("gui_theme") == "light"
+          and rf.load_saved_config().get("gui_theme") == "light")
+    app.theme.set("dark")
+    app.apply_theme()
+    settle()
+    check("theme: dark palette applied", g.COLORS["bg"] == g.DARK["bg"])
+    app.revert()
+    answers.clear()
+    app.cleanup()
+    wait_cli()
+    text = app.console.get("1.0", "end")
+    check("cleanup: asks first, then runs --cleanup --yes", any("Full cleanup" in str(a) for a in answers)
+          and "--cleanup --yes" in text and "Cleanup complete" in text and not rf.CONFIG_PATH.exists(), text[-800:])
+    check("cleanup: window shows defaults again", app.vars["sensitivity"].get() == "1.00" and not app.dirty)
+    root.destroy()
+
+print(f"\n{failures} failure(s)")
+sys.exit(1 if failures else 0)

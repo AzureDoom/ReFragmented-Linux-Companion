@@ -52,7 +52,12 @@ class Dev:
     def __init__(s, name, caps):
         s.name, s.caps = name, caps; s.fd, s.wfd = os.pipe(); s.q = []
     def capabilities(s): return s.caps
-    def read(s): os.read(s.fd, 100); q, s.q = s.q, []; return q
+    gone = False
+    def read(s):
+        os.read(s.fd, 100)
+        if s.gone: raise OSError(19, "No such device")
+        q, s.q = s.q, []; return q
+    def unplug(s): s.gone = True; os.write(s.wfd, b"x"); time.sleep(0.1)
     def push(s, *evs): s.q += [Ev(e.EV_KEY, c, v) for c, v in evs]; os.write(s.wfd, b"x"); time.sleep(0.05)
     grabbed = False; held = ()
     def active_keys(s): return list(s.held)
@@ -60,7 +65,7 @@ class Dev:
     def ungrab(s): s.grabbed = False
     def close(s): pass
 
-def run(bindings, script, block="off", passed=None):
+def run(bindings, script, block="off", passed=None, camera="hold"):
     """Start a fresh worker with the companion's arguments for these bindings, play the script, return game keys
     sent (keys passed through for --block-real-keys go to the passed list)."""
     w = load(f"worker{time.monotonic_ns()}", tmp)
@@ -76,8 +81,12 @@ def run(bindings, script, block="off", passed=None):
     w.UInput = UI; w.InputDevice = devs.__getitem__; w.evdev.list_devices = lambda: list(devs)
     w.signal.signal = lambda *a: None
     r, wr = os.pipe(); old_stdin = sys.stdin; sys.stdin = os.fdopen(r, "rb", 0)
+    global send_focus, current_out, current_devs
+    current_out = out; current_devs = devs
+    send_focus = lambda on: os.write(wr, b"FOCUS:1\n" if on else b"FOCUS:0\n")
     st = rf.Settings(install_dir=None, scroll_zoom=False, title=None, bindings=bindings, steam_path=None,
-                     invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0, block_real_keys=block)
+                     invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0, block_real_keys=block,
+                     camera_keys=camera)
     sys.argv = ["worker"] + rf.worker_args(st)[4:]
     t = threading.Thread(target=w.main, daemon=True); t.start()
     os.write(wr, b"FOCUS:1\n"); time.sleep(0.05)
@@ -95,12 +104,12 @@ out = run(B, defaults)
 check("worker: default bindings unchanged", out == [("KEY_M", 1), ("KEY_M", 0), ("KEY_Z", 1), ("KEY_Z", 0),
       ("KEY_X", 1), ("KEY_X", 0), ("KEY_F", 1), ("KEY_F", 0)], out)
 
-custom = {**B, "capture": ("f7",), "triangle": ("q", "mouse_back"), "circle": ("mouse_forward",),
+custom = {**B, "capture": ("f7",), "triangle": ("r", "mouse_back"), "circle": ("mouse_forward",),
           "cross": ("mouse_left",), "square": ("mouse_middle", "mouse_right")}
 def remapped(k, m):
     k.push((e.KEY_F8, 1)); m.push((e.BTN_LEFT, 1)); m.push((e.BTN_LEFT, 0))   # old capture key: nothing
     k.push((e.KEY_F7, 1))
-    k.push((e.KEY_Q, 1)); m.push((e.BTN_SIDE, 1)); k.push((e.KEY_Q, 0)); m.push((e.BTN_SIDE, 0))
+    k.push((e.KEY_R, 1)); m.push((e.BTN_SIDE, 1)); k.push((e.KEY_R, 0)); m.push((e.BTN_SIDE, 0))
     m.push((e.BTN_LEFT, 1)); m.push((e.BTN_LEFT, 0)); m.push((e.BTN_RIGHT, 1)); m.push((e.BTN_RIGHT, 0))
     k.push((e.KEY_TAB, 1)); k.push((e.KEY_TAB, 0))                         # old triangle key: nothing
     m.push((e.BTN_EXTRA, 1)); k.push((e.KEY_F7, 1))                        # capture off releases X
@@ -108,6 +117,49 @@ out = run(custom, remapped)
 check("worker: remapped bindings", out == [("KEY_M", 1), ("KEY_M", 0), ("KEY_Z", 1), ("KEY_Z", 0),
       ("KEY_F", 1), ("KEY_F", 0), ("KEY_X", 1), ("KEY_X", 0)], out)
 
+shoulders = {**B, "l1": ("mouse_back",), "r1": ("mouse_forward",), "l2": ("g",), "r2": ("h",),
+             "l3": ("t",), "r3": ("y",)}
+def shoulder_presses(k, m):
+    k.push((e.KEY_F8, 1))
+    for code in (e.BTN_SIDE, e.BTN_EXTRA):
+        m.push((code, 1)); m.push((code, 0))
+    for code in (e.KEY_G, e.KEY_H, e.KEY_T, e.KEY_Y):
+        k.push((code, 1)); k.push((code, 0))
+out = run(shoulders, shoulder_presses)
+check("worker: L1/R1/L2/R2/L3/R3 send Q/E/1/2/C/V", out == [(c, v) for c in ("KEY_Q", "KEY_E", "KEY_1", "KEY_2", "KEY_C", "KEY_V")
+      for v in (1, 0)], out)
+
+
+# --camera-keys: steady mouse movement, a small step every 20 ms
+def steady(k, m):
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    for _ in range(40):
+        m.q.append(Ev(e.EV_REL, e.REL_X, 6)); os.write(m.wfd, b"x"); time.sleep(0.02)
+    time.sleep(0.2)
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+tap_out = run(B, steady, camera="tap")
+hold_out = run(B, steady, camera="hold")
+tap_presses = tap_out.count(("KEY_L", 1)); hold_presses = hold_out.count(("KEY_L", 1))
+check("worker camera tap: steady movement is many taps", tap_presses >= 8, tap_out)
+check("worker camera hold: steady movement is one held press, released after", hold_presses == 1
+      and hold_out.count(("KEY_L", 0)) == 1 and hold_out.index(("KEY_L", 1)) < hold_out.index(("KEY_L", 0)), hold_out)
+check("worker camera keys: flag passed for hold (the default), not for tap", "--camera-keys" not in rf.worker_args(rf.Settings(
+      install_dir=None, scroll_zoom=False, title=None, steam_path=None, invert_y=False, scroll_step=1.0, backend="evdev",
+      sensitivity=1.0, camera_keys="tap")) and rf.worker_args(rf.Settings(install_dir=None, scroll_zoom=False, title=None, steam_path=None,
+      invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0, camera_keys="hold"))[-2:] == ["--camera-keys", "hold"])
+
+# Focus flicker: a short loss releases keys but keeps mouse look; a longer one ends it.
+def flicker(k, m):
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    send_focus(False); time.sleep(0.1); send_focus(True); time.sleep(0.1)
+    m.q.append(Ev(e.EV_REL, e.REL_X, 30)); os.write(m.wfd, b"x"); time.sleep(0.15)
+    flicker.after_short = list(current_out)
+    send_focus(False); time.sleep(0.5); send_focus(True); time.sleep(0.1)
+    m.q.append(Ev(e.EV_REL, e.REL_X, 30)); os.write(m.wfd, b"x"); time.sleep(0.15)
+flick_out = run(B, flicker)
+check("worker focus: a 0.1 s flicker keeps mouse look (movement still turns)", ("KEY_L", 1) in flicker.after_short, flicker.after_short)
+check("worker focus: a 0.5 s loss ends mouse look (later movement ignored)",
+      flick_out.count(("KEY_L", 1)) == flicker.after_short.count(("KEY_L", 1)), flick_out)
 
 # --block-real-keys
 def blocking(k, m):
@@ -136,6 +188,56 @@ check("worker block always: active without mouse look", passed == [], passed)
 passed = []
 out = run(B, lambda k, m: (k.push((e.KEY_I, 1)), k.push((e.KEY_Q, 1))), "off", passed)
 check("worker block off: nothing grabbed or passed", passed == [], passed)
+
+# Several keyboards and mice: inputs are tracked per device, and unplugging one releases only what it held.
+def kbd2():
+    k2 = Dev("kbd2", {e.EV_KEY: [e.KEY_A, e.KEY_SPACE]}); current_devs["/k2"] = k2; time.sleep(1.7)  # next device scan
+    return k2
+def two_keyboards(k, m):
+    k2 = kbd2()
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    k.push((e.KEY_TAB, 1)); k2.push((e.KEY_TAB, 1)); k.push((e.KEY_TAB, 0))
+    two_keyboards.after_one_release = list(current_out)
+    k2.push((e.KEY_TAB, 0))
+out = run(B, two_keyboards)
+check("worker devices: releasing a key on one keyboard keeps it held while another still holds it",
+      two_keyboards.after_one_release == [("KEY_M", 1)] and out == [("KEY_M", 1), ("KEY_M", 0)], (two_keyboards.after_one_release, out))
+def unplug_holding(k, m):
+    k2 = kbd2()
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    k2.push((e.KEY_TAB, 1)); k2.unplug()
+    unplug_holding.after = list(current_out)
+    m.q.append(Ev(e.EV_REL, e.REL_X, 30)); os.write(m.wfd, b"x"); time.sleep(0.15)   # mouse look still on
+out = run(B, unplug_holding)
+check("worker devices: unplugging a keyboard while it holds a key releases that key",
+      unplug_holding.after == [("KEY_M", 1), ("KEY_M", 0)], unplug_holding.after)
+check("worker devices: mouse look stays on while another keyboard remains", ("KEY_L", 1) in out, out)
+def unplug_mouse(k, m):
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    m.push((e.BTN_LEFT, 1)); unplug_mouse.held = list(current_out)
+    del current_devs["/m"]; time.sleep(1.7)   # gone from the device list, no read error
+out = run(B, unplug_mouse)
+check("worker devices: a mouse that disappears while holding a button releases it",
+      unplug_mouse.held == [("KEY_X", 1)] and out == [("KEY_X", 1), ("KEY_X", 0)], (unplug_mouse.held, out))
+def passthrough_two(k, m):
+    k2 = kbd2(); time.sleep(0.1)
+    k.push((e.KEY_Q, 1)); k2.push((e.KEY_Q, 1)); k.push((e.KEY_Q, 0))
+    passthrough_two.after_one = list(passed)
+    k2.unplug()
+passed = []
+run(B, passthrough_two, "always", passed)
+check("worker devices: passthrough keeps a key down while any grabbed keyboard holds it, and unplugging releases it",
+      passthrough_two.after_one == [("KEY_Q", 1)] and passed == [("KEY_Q", 1), ("KEY_Q", 0)], (passthrough_two.after_one, passed))
+def modifier_unplug(k, m, w):
+    k2 = kbd2()
+    k2.push((e.KEY_LEFTSHIFT, 1)); k2.unplug()
+    k.push((e.KEY_F9, 1)); k.push((e.KEY_F9, 0))
+import contextlib, io
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    run(B, modifier_unplug)
+check("worker devices: Shift held on an unplugged keyboard no longer counts", "Scroll zoom (I/K on wheel): True" in buf.getvalue()
+      and "REFRAGMENTED_SCROLL_STEP" not in buf.getvalue(), buf.getvalue())
 w = load("wparse", tmp)
 for spec in ["circle=KEY_X", "capture=BTN_LEFT", "triangle=KEY_F9", "triangle=KEY_LEFTCTRL", "triangle=../x",
              "triangle=BTN_TOUCH", "triangle=KEY_NOPE", "capture=none", "nope=KEY_Q"]:
