@@ -1,0 +1,136 @@
+# Changelog
+
+All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
+
+## [Patch 4.2] - remappable controls
+
+### Added
+- **Key remapping.** The helper's controls (mouse look, scroll zoom, and the Circle / Cross / Square / Triangle buttons) can be moved to other keys or mouse buttons, including the back and forward side buttons:
+  - `--bind ACTION=INPUT[,INPUT...]` changes one action (repeat it for several; `none` unbinds a face button).
+  - `--show-bindings` prints the bindings, the reserved keys, and every available input.
+  - `--reset-bindings [ACTION ...]` puts some or all actions back to the defaults.
+- Bindings are saved in `config.json` under `"bindings"`, and only the changed actions are stored. They work on X11 and in the Wayland worker. The defaults are exactly as before.
+- Validation: every keyboard key the game uses is blocked automatically: `W A S D I J K L X Z F M`, the client hotkeys F2 (notifications), F12 (hide HUD), Enter (chat), Escape and Print Screen, plus Shift/Ctrl. Controllers are never touched, so gamepad and helper work together. Also, an input can belong to only one action, and mouse look and scroll zoom must stay on keyboard keys. A refused change leaves the saved bindings untouched. Invalid or conflicting saved bindings fall back to the defaults with a warning.
+- The Wayland worker checks bindings again with its own allowlist, so it only accepts keyboard keys and the five mouse buttons, never a reserved key.
+- New `tests/test_worker.py` runs the real worker code against fake input devices.
+
+### Changed
+- Wayland worker version 4.2: run `python3 refragmented-linux.py --reinstall-worker` once. Until you do, the companion uses the default bindings and says why.
+- The Wayland worker explicitly skips gamepads and joysticks, so it never opens or grabs a controller.
+- The Wayland worker now recognizes a keyboard by its letter and space keys instead of requiring F8, so a keyboard without F8 works once mouse look is bound to another key.
+- On X11, the terminal now prints `Mouse look: False (game window lost focus)` when focus loss releases the mouse, instead of releasing it silently.
+- The startup line lists your current bindings.
+- A `config.json` that holds only bindings no longer counts as saved defaults, so the first-run prompts and the shortcut's first-run terminal still appear.
+
+## [Patch 4.1] - fixes from real-hardware testing
+
+Tested on Wayland (COSMIC) with Proton 11.0.
+
+### Fixed
+- **Camera turning is smooth.** The game turns the camera once per key-press message, so a held `I`/`J`/`K`/`L` gave one step, a pause for the system's key-repeat delay, then a burst. Camera keys are now tapped instead: 30 ms down and 30 ms up while movement is pending. Every new movement or reversal taps for at least 50 ms, so small nudges still register, and a press that has started always lasts its full 30 ms. Applies to both the Wayland worker and X11. The X11 version was measured against the real game window (17 taps per second of steady movement, 30 to 33 ms each).
+- `wayland-worker.sh --reinstall` and `--uninstall` now refuse cleanly while the worker is running and change nothing. Before, `userdel` failed partway through the uninstall and left it half done. The service account is now removed first, so a failure leaves everything else in place.
+- `--runner proton` (or `--runner wine`) now uses your saved build of that kind, such as your chosen Proton-GE, instead of the newest one detected.
+
+### Added
+- The worker now carries a version. If the installed worker doesn't match the companion, the companion says so and offers to run `--reinstall` (or prints the command when it can't ask).
+- The shortcut launcher opens its terminal with `$TERMINAL` if you set one, then with `cosmic-term` on COSMIC, before trying the other terminals. `cosmic-term` was also added to the fallback list.
+
+**Wayland users:** run `python3 refragmented-linux.py --reinstall-worker` once to get the tap fix (the companion offers this when it detects the old worker).
+
+## [Patch 4] - merged release
+
+This release merges the two development branches (Patch 3 with shortcuts, cleanup, and multi-runner discovery, and the scroll-zoom branch with the focus-locked Wayland worker), so every feature from both is available in one script, and fixes the safety issues found in review.
+
+### Added
+
+#### Camera scroll zoom
+- Added `--scroll-zoom` / `--no-scroll-zoom`, `--scroll-step`, and the in-game **F9** toggle, which move the vertical camera keys (`I`/`K`) from vertical mouse movement to the mouse scroll wheel. Works on both X11 and Wayland.
+- Scroll speed now follows mouse sensitivity. Each notch used to hold the camera key for only 0.05 s, half of what the mouse could, so scroll mode felt slow. Now a notch holds it for 0.1 s × sensitivity × scroll step, and notches add up to 0.5 s so steady scrolling keeps the key held. At the defaults, steady scrolling and steady mouse movement turn the camera at about the same speed (measured against the real game window under X11).
+- Added **Shift+F9** / **Ctrl+F9** to make scrolling faster or slower in game (×1.25 per press, 0.1 to 10). The new value is saved to `config.json` right away on X11 and Wayland (the Wayland worker reports it to the companion). Wayland users need to reinstall the worker once (`--reinstall-worker`).
+
+#### Game window detection and focus lock
+- The game window is now found from `Re-Fragment.exe` through `WM_CLASS`, `_NET_WM_PID`, and matching the game process to the selected prefix in `/proc` (environment, working directory, or open files). `--title` is now optional and only adds a match; the launcher window is always excluded.
+- X11: capture is released when the game window loses focus or the game process exits.
+- Wayland: the companion checks game focus through XWayland and reports it to the worker (`FOCUS:1` / `FOCUS:0`); the worker only captures and sends keys while the game is running and focused, and releases everything otherwise.
+
+#### Wayland worker
+- `wayland-worker.sh` now contains the worker itself, so no separate `refragmented-input-worker.py` is needed. It supports `--install`, `--install-passwordless`, `--reinstall`, `--reinstall-passwordless`, `--uninstall`, and `--help`.
+- Added an opt-in scoped passwordless rule (`/etc/sudoers.d/refragmented-worker`) that allows only the worker command as `refragmented-input`, shown with a security notice, confirmed interactively, and validated with `visudo -cf`. The companion detects it with `sudo -n -l` and then starts the worker with `sudo -n`.
+- The companion offers to run `wayland-worker.sh` (normal or passwordless install) when the worker is missing on Wayland.
+- Added `--reinstall-worker` to run `sudo sh wayland-worker.sh --reinstall` from the companion.
+
+#### Runner and defaults options
+- `--runner` now also accepts `wine` and `proton` (choose among runners of that kind; Proton lists the newest Proton-GE builds first) in addition to `auto`, runner names, and paths.
+- Added `--proton-path` (a Proton build folder or its `proton` script) and `--steam-path` (Steam client folder for `STEAM_COMPAT_CLIENT_INSTALL_PATH`, runner discovery, and Steam shortcuts).
+- Added `--save-defaults` (`--save-config` remains as an alias), `--show-defaults`, and `--clear-defaults`. Saved defaults now also include the Proton build, Steam path, backend, sensitivity, inversion, scroll settings, and title.
+- Added `--no-invert-y` to override a saved `--invert-y`.
+- Prefix discovery now also lists `~/.proton-refragmented` and this tool's default prefixes before the game is copied in, shows whether each prefix is Wine or Proton and has the game installed, and prefers a runner of the matching kind.
+- With `--non-interactive`, the companion now says which option it picked when several were found.
+- Added a test script (`tests/test_companion.py`).
+- The Wine setup instructions printed by the companion, and the README, now include `winetricks -q dotnet48`, the confirmed fix for a launcher that won't open (the launcher is a .NET Framework 4.8 program).
+
+### Changed
+- `refragmented-linux.py` is restructured into functions with a `main()` entry point instead of running at import time, so it can be tested. User-facing errors are printed as `error: ...` with exit status 2.
+- Proton launches now set `SteamAppId` / `SteamGameId` defaults and create `drive_c/windows/system32` and `syswow64` before Proton copies its runtime DLLs. Auto-exit uses Proton's own `wineserver` when the build ships one.
+- `wayland-worker.sh` with no option now prints help instead of installing.
+- `--title` no longer defaults to `re-fragment`; window detection no longer depends on the title.
+- Saved config files are written with mode `0600` and include a `version` field. Configs from both earlier branches still load.
+
+### Fixed
+- The installation check no longer rejects symlinks above `drive_c`, which made it fail on every run where `/home` is a symlink (Fedora Atomic, Bazzite, Silverblue) or a Steam library is reached through a link. Links inside `drive_c` are still rejected.
+- Prefix process matching compares whole paths, so `~/.wine` no longer matches `~/.wine-refragmented`, and a shell that only exports `WINEPREFIX` no longer keeps the helper waiting.
+- A saved runner that has been uninstalled now gives a warning and falls back to detection instead of stopping every launch.
+- A partial `--runner` name that matches several runners now asks (or reports the matches) instead of silently picking one.
+- Unreadable runner or prefix folders no longer crash discovery.
+- `--sensitivity` and `--scroll-step` reject `nan`, `inf`, zero, negative, and out-of-range values; invalid values in `config.json` are ignored instead of crashing.
+- Fixed an invalid escape sequence warning in the generated launcher wrapper.
+- `.desktop` `Exec=` quoting now follows the Desktop Entry spec for paths with spaces or special characters.
+
+### Security
+- `--cleanup` and `--reinstall-worker` only run `wayland-worker.sh` from the companion's own folder, never from the current directory, since it runs as root.
+- Steam `shortcuts.vdf`: the shortcut is matched by its launch command (the wrapper path) instead of by name, so a user's own shortcut called "ReFragmented" is never overwritten or deleted. Updates keep Steam's appid, play time, and tags, and new shortcuts get the appid Steam itself would compute so artwork stays attached. Writes are atomic, the original file is kept once as `shortcuts.vdf.refragmented-orig.bak`, and a warning is shown if Steam is running.
+- `config.json`, the `.desktop` files, and the launcher wrapper are written atomically.
+- `wayland-worker.sh --reinstall` checks requirements before uninstalling, so a missing dependency can't leave the old worker removed with nothing installed. The legacy broad `/etc/sudoers.d/refragmented` rule is removed on every install, reinstall, and uninstall. The passwordless setup refuses user names with characters that aren't allowed in a sudoers rule.
+- The launcher wrapper's password check now asks sudo about the exact worker command, so it is correct with the scoped passwordless rule.
+
+## [Patch 3]
+
+### Added
+
+#### Desktop & Steam Shortcut Integration
+- Added `--create-shortcuts` CLI option to generate both a Freedesktop application menu entry (`~/.local/share/applications/refragmented-linux.desktop`) and a Steam non-Steam game shortcut across detected Steam `userdata/*/config/shortcuts.vdf` profiles (creating a `.vdf.bak` backup before modifying).
+- Added `--desktop-icon` CLI option to optionally copy the generated `.desktop` shortcut onto `~/Desktop` when running `--create-shortcuts`.
+- Added `--remove-shortcuts` CLI option to remove the generated `.desktop` entries, launcher wrapper script, and Steam non-Steam game shortcut.
+- Added a dynamic launcher wrapper (`~/.local/share/refragmented-linux/launch-refragmented.sh`) that forwards custom launch flags (`--sensitivity`, `--invert-y`, `--runner`, `--wine-prefix`, `--install-dir`, `--backend`, `--title`, `--no-auto-exit`) and automatically opens a terminal on first-time runs (whenever `~/.config/refragmented-linux/config.json` does not exist yet) or when `sudo` requires a password for the Wayland `evdev` worker, while launching silently without a terminal when `config.json` exists and no password is needed.
+
+#### Full Toolkit Cleanup & Unified Wayland Worker Script
+- Added `--cleanup` CLI option with an itemized warning and interactive `y/N` confirmation prompt that uninstalls the Wayland input worker (`sudo sh wayland-worker.sh --uninstall`), deletes `~/.config/refragmented-linux/config.json`, and removes all created `.desktop` entries, wrapper scripts, and Steam non-Steam game shortcuts while leaving Wine/Proton prefixes and game files intact.
+- Consolidated `install-wayland.sh` and `uninstall-wayland.sh` into a unified `wayland-worker.sh` script supporting `--install` (default), `--uninstall`, `--reinstall`, and `--help`.
+
+## [Multi-runner release]
+
+### Added
+
+#### Multi-Runner Support (System Wine, Valve Proton, Proton-GE, Lutris, Bottles, Heroic)
+- Added automatic runner discovery across standard Linux paths, Steam libraries (`libraryfolders.vdf`), Lutris runners, Bottles runners, and Heroic Wine/Proton installations.
+- Added `--runner` CLI option to select a runner by auto-detection, friendly name (e.g., `wine`, `Proton-GE`, `Proton Experimental`), or direct path to a `wine` binary or `proton` script.
+- Added `--list-runners` CLI option to inspect all discovered Wine and Proton runners and exit.
+- Added automatic Proton environment initialization (`STEAM_COMPAT_DATA_PATH`, `STEAM_COMPAT_CLIENT_INSTALL_PATH`, and `compatdata/pfx` prefix mapping).
+- Added Proton lifecycle monitoring by polling running processes inside the target prefix when `wineserver -w` is unavailable or incompatible with the Proton build.
+
+#### Automatic Prefix & Game Installation Discovery
+- Added automatic scanning for existing prefixes containing `drive_c/Games/Re-Fragmented` across `~/.wine-refragmented`, `~/.wine`, Steam `compatdata`, Lutris prefixes, Bottles prefixes, and Heroic prefixes.
+- Added interactive selection prompts when multiple runners or prefixes are detected on a TTY.
+
+#### Automatic Save Prompt & Persistent Default Configuration
+- Added persistent configuration storage at `~/.config/refragmented-linux/config.json` (`$XDG_CONFIG_HOME/refragmented-linux/config.json`).
+- Added an automatic save prompt (`Save this configuration as your default for future launches? [Y/n]:`) that runs whenever `config.json` does not exist yet (even when only one runner and prefix are detected and no selection menu was shown), unless `--non-interactive` is passed.
+- Added automatic loading of saved `runner`, `wine_prefix`, and `install_dir` defaults on subsequent launches without re-prompting.
+- Added `--save-config` to explicitly save or overwrite default configuration values and `--non-interactive` to skip interactive selection and save prompts.
+
+### Changed
+- **Launcher Execution**: Replaced hardcoded `wine` invocation with unified runner execution supporting both standard `wine` binaries and Valve Proton / Proton-GE `proton run` workflows.
+- **Prefix Path Resolution**: Normalized prefix paths so Proton `compatdata` directories automatically resolve their inner `pfx/` directory for `drive_c` validation and launcher startup.
+- **Wine Availability Validation**: Updated `--check-only` and startup checks to validate the selected Wine or Proton runner rather than requiring `wine` on `PATH`.
+- **Setup Guidance**: Updated `setup_help()` instructions to display runner-aware initialization and launch commands (`wineboot -u` / `wine` for Wine, or `STEAM_COMPAT_DATA_PATH` + `proton run` for Proton).
+- **Documentation**: Updated `README.md` with Proton / Proton-GE setup guides, runner/prefix auto-discovery details, persistent configuration instructions, and new CLI options (`--runner`, `--list-runners`, `--save-config`, `--non-interactive`).

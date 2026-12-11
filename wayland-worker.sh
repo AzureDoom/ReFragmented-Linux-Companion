@@ -7,10 +7,12 @@ worker_file="$worker_dir/input-worker.py"
 rule=/etc/udev/rules.d/99-refragmented-worker-uinput.rules
 module=/etc/modules-load.d/refragmented-uinput.conf
 sudoers_file=/etc/sudoers.d/refragmented-worker
+# Broad passwordless rule installed by some older releases; always removed.
+legacy_sudoers_file=/etc/sudoers.d/refragmented
 
 show_help() {
     cat <<EOF
-Usage: sudo ./$(basename "$0") [OPTION]
+Usage: sudo sh $(basename "$0") [OPTION]
 
 Manage the isolated Wayland evdev/uinput input worker for Re-Fragmented.
 
@@ -21,15 +23,23 @@ Options:
   --install-passwordless  Same as --install, plus prompt to configure a scoped
                           sudoers rule ($sudoers_file) allowing the invoking
                           user to launch only this worker without a password.
+  --reinstall             Uninstall the existing worker/rules/account and run a
+                          clean --install (preserves passwordless sudoers rule
+                          if already configured, unless --install is run).
+  --reinstall-passwordless
+                          Uninstall the existing worker/rules/account and run a
+                          clean --install-passwordless.
   --uninstall             Remove the input worker script, udev/module rules,
-                          optional scoped sudoers rule, and '$account' user/group.
+                          optional scoped sudoers rule (and any legacy
+                          /etc/sudoers.d/refragmented rule), and the
+                          '$account' user/group.
   -h, --help              Show this help message and exit.
 EOF
 }
 
 require_root() {
     if [ "$(id -u)" -ne 0 ]; then
-        echo "Run this command with sudo (e.g., sudo ./$(basename "$0") $1)." >&2
+        echo "Run this command with sudo (e.g., sudo sh $(basename "$0") $1)." >&2
         exit 1
     fi
 }
@@ -49,6 +59,13 @@ configure_passwordless_sudo() {
         echo 'Unable to determine non-root desktop user from SUDO_USER; skipping passwordless sudoers setup.' >&2
         exit 1
     fi
+    # Only plain user names may go into a sudoers rule.
+    case "$target_user" in
+        *[!A-Za-z0-9._-]*|-*)
+            echo "User name '$target_user' contains characters not allowed in a sudoers rule; refusing." >&2
+            exit 1
+            ;;
+    esac
     if ! getent passwd "$target_user" >/dev/null; then
         echo "Target user '$target_user' does not exist; refusing to create sudoers rule." >&2
         exit 1
@@ -83,7 +100,7 @@ Residual risks to accept:
   * While the game window is actively focused and F8 capture is toggled on, the
     worker reads raw mouse/keyboard events and injects those 8 game keys.
   * If you prefer prompting for your password at each launch, answer 'N' below
-    (or run 'sudo ./$(basename "$0") --install' instead).
+    (or run 'sudo sh $(basename "$0") --install' instead).
 ================================================================================
 EOF
 
@@ -117,10 +134,7 @@ EOF
     esac
 }
 
-do_install() {
-    mode="$1"
-    require_root "$mode"
-
+preflight_install() {
     if ! getent group input >/dev/null; then
         echo 'This installer requires a distribution with an input group for evdev devices.' >&2
         exit 1
@@ -129,6 +143,18 @@ do_install() {
         echo 'Install the distribution-provided python3-evdev package first.' >&2
         exit 1
     fi
+    for tool in useradd runuser pgrep udevadm modprobe; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Required tool '$tool' was not found." >&2
+            exit 1
+        fi
+    done
+}
+
+do_install() {
+    mode="$1"
+    require_root "$mode"
+    preflight_install
     if ! getent passwd "$account" >/dev/null; then
         useradd --system --user-group --groups input --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$account"
     fi
@@ -155,26 +181,104 @@ def parse_args():
     p.add_argument('--invert-y', action='store_true')
     p.add_argument('--scroll-zoom', action='store_true')
     p.add_argument('--scroll-step', type=float, default=1.0)
-    return p.parse_args()
+    p.add_argument('--bind', action='append', default=[], metavar='ACTION=CODE[,CODE...]')
+    args = p.parse_args()
+    if args.sensitivity <= 0:
+        p.error('sensitivity must be positive')
+    if not 0 < args.scroll_step <= MAX_SCROLL_STEP:
+        p.error('scroll-step must be greater than 0 and at most 10')
+    try:
+        args.bindings = parse_bindings(args.bind)
+    except ValueError as exc:
+        p.error(str(exc))
+    return args
+
+# Action -> key sent to the game (None: a companion hotkey). Defaults match refragmented-linux.py.
+ACTION_OUTPUT = {'capture': None, 'scroll_mode': None,
+                 'circle': 'KEY_X', 'cross': 'KEY_Z', 'square': 'KEY_F', 'triangle': 'KEY_M'}
+DEFAULT_BINDINGS = {'capture': ['KEY_F8'], 'scroll_mode': ['KEY_F9'], 'circle': ['BTN_LEFT'],
+                    'cross': ['BTN_RIGHT', 'KEY_SPACE'], 'square': ['BTN_MIDDLE'], 'triangle': ['KEY_TAB']}
+MOUSE_BUTTONS = ('BTN_LEFT', 'BTN_RIGHT', 'BTN_MIDDLE', 'BTN_SIDE', 'BTN_EXTRA')
+# The game's own keymap keys and the scroll-speed modifiers can never be bound.
+RESERVED_CODES = ('KEY_I', 'KEY_J', 'KEY_K', 'KEY_L', 'KEY_X', 'KEY_Z', 'KEY_F', 'KEY_M',
+                  'KEY_W', 'KEY_A', 'KEY_S', 'KEY_D', 'KEY_F2', 'KEY_F12', 'KEY_ENTER', 'KEY_KPENTER',
+                  'KEY_ESC', 'KEY_SYSRQ',
+                  'KEY_LEFTSHIFT', 'KEY_RIGHTSHIFT', 'KEY_LEFTCTRL', 'KEY_RIGHTCTRL')
+
+def parse_bindings(specs):
+    """Return action -> list of (code, is_mouse), with --bind overrides applied and checked."""
+    names = {a: list(v) for a, v in DEFAULT_BINDINGS.items()}
+    for spec in specs:
+        action, sep, text = spec.partition('=')
+        if not sep or action not in ACTION_OUTPUT:
+            raise ValueError(f'bad --bind {spec!r}')
+        items = [t.strip() for t in text.split(',') if t.strip()]
+        if items == ['none'] and ACTION_OUTPUT[action] is not None:
+            items = []
+        elif not items:
+            raise ValueError(f'--bind {action}: no inputs')
+        for name in items:
+            if not ((name.startswith('KEY_') and name[4:].replace('_', '').isalnum()) or name in MOUSE_BUTTONS):
+                raise ValueError(f'--bind {action}: {name!r} is not allowed')
+            if not isinstance(getattr(e, name, None), int):
+                raise ValueError(f'--bind {action}: unknown code {name!r}')
+            if name in RESERVED_CODES:
+                raise ValueError(f'--bind {action}: {name} is reserved for the game')
+            if ACTION_OUTPUT[action] is None and not name.startswith('KEY_'):
+                raise ValueError(f'--bind {action}: must be a keyboard key')
+        if len(set(items)) != len(items):
+            raise ValueError(f'--bind {action}: repeated input')
+        names[action] = items
+    seen = {}
+    for action, items in names.items():
+        for name in items:
+            if name in seen:
+                raise ValueError(f'{name} is bound to both {seen[name]} and {action}')
+            seen[name] = action
+    return {a: [(getattr(e, n), n in MOUSE_BUTTONS) for n in items] for a, items in names.items()}
+
+# Keep these in step with refragmented-linux.py. The companion reads WORKER_VERSION from the
+# installed file and offers a reinstall when it differs from its own.
+WORKER_VERSION = '4.2'
+SCROLL_NOTCH_HOLD = 0.10   # seconds of I/K hold per notch at sensitivity 1.0 and scroll step 1.0
+SCROLL_MAX_HOLD = 0.5      # notches add up to this, so steady scrolling keeps the key held
+MIN_SCROLL_STEP = 0.1
+MAX_SCROLL_STEP = 10.0
+SCROLL_STEP_FACTOR = 1.25  # Shift+F9 faster, Ctrl+F9 slower
+# The game turns the camera once per key-press message, so camera keys are tapped, not held.
+CAMERA_TAP_HALF = 0.03     # seconds down, then as long up, while movement is pending
+CAMERA_MIN_MOVE = 0.05     # every movement taps for at least this long, so small nudges count
+
+def is_gamepad(keys):
+    # Controllers are never opened, read or grabbed, so they keep working alongside the helper.
+    return any(c in keys for c in (e.BTN_GAMEPAD, e.BTN_JOYSTICK, e.BTN_THUMBL, e.BTN_TRIGGER_HAPPY1))
 
 def is_keyboard(dev):
     caps = dev.capabilities(); keys = caps.get(e.EV_KEY, []); rel = caps.get(e.EV_REL, [])
-    if e.REL_X in rel or e.REL_Y in rel: return False
-    return e.KEY_F8 in keys and e.KEY_A in keys
+    if e.REL_X in rel or e.REL_Y in rel or is_gamepad(keys): return False
+    return e.KEY_A in keys and e.KEY_SPACE in keys
 
 def is_mouse(dev):
     caps = dev.capabilities(); rel = caps.get(e.EV_REL, []); keys = caps.get(e.EV_KEY, [])
-    return e.REL_X in rel and e.REL_Y in rel and e.BTN_LEFT in keys
+    return e.REL_X in rel and e.REL_Y in rel and e.BTN_LEFT in keys and not is_gamepad(keys)
 
 def main():
     args = parse_args()
     scroll_zoom = args.scroll_zoom
+    scroll_step = args.scroll_step
+    modifiers = set()
+    key_actions = {}; button_actions = {}
+    for action, inputs in args.bindings.items():
+        for code, is_button in inputs:
+            (button_actions if is_button else key_actions)[code] = action
+    action_output = {a: getattr(e, o) for a, o in ACTION_OUTPUT.items() if o}
     os.set_blocking(sys.stdin.fileno(), False)
     ui = UInput({e.EV_KEY: [e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_X, e.KEY_Z, e.KEY_F, e.KEY_M]},
                 name='refragmented-virtual-input')
 
     keyboards = {}; mice = {}; grabbed_mice = set()
-    captured = False; game_focused = False; pressed_keys = set(); z_sources = set()
+    captured = False; game_focused = False; pressed_keys = set(); sources = {a: set() for a in action_output}
+    tap_key = [None, None]; tap_down = [False, False]; tap_next = [0., 0.]
     rem = [0., 0.]; last_heartbeat = time.monotonic(); last_tick = last_heartbeat; last_scan = 0.
     stdin_buf = b''; running = True
 
@@ -191,16 +295,19 @@ def main():
         elif not down and code in pressed_keys:
             pressed_keys.discard(code); ui.write(e.EV_KEY, code, 0); ui.syn()
 
-    def set_z_source(source, down):
+    def set_source(action, source, down):
+        # An action's game key stays down while any of its inputs is held.
         if down and not game_focused: return
-        if down: z_sources.add(source)
-        else: z_sources.discard(source)
-        send_key(e.KEY_Z, bool(z_sources))
+        if down: sources[action].add(source)
+        else: sources[action].discard(source)
+        send_key(action_output[action], bool(sources[action]))
 
     def release_all():
         for code in list(pressed_keys): ui.write(e.EV_KEY, code, 0)
         if pressed_keys: ui.syn()
-        pressed_keys.clear(); z_sources.clear(); rem[0] = 0.; rem[1] = 0.
+        pressed_keys.clear(); rem[0] = 0.; rem[1] = 0.
+        for held in sources.values(): held.clear()
+        tap_key[:] = [None, None]; tap_down[:] = [False, False]; tap_next[:] = [0., 0.]
 
     def set_capture(state):
         nonlocal captured
@@ -279,29 +386,38 @@ def main():
                 try:
                     for ev in dev.read():
                         if kind == 'kbd' and ev.type == e.EV_KEY:
-                            if ev.code == e.KEY_F8 and ev.value == 1:
+                            if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT, e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL):
+                                name = 'shift' if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT) else 'ctrl'
+                                if ev.value: modifiers.add((name, ev.code))
+                                else: modifiers.discard((name, ev.code))
+                            shift = any(m[0] == 'shift' for m in modifiers)
+                            ctrl = any(m[0] == 'ctrl' for m in modifiers)
+                            action = key_actions.get(ev.code)
+                            if action == 'scroll_mode' and ev.value == 1 and game_focused and (shift or ctrl):
+                                factor = SCROLL_STEP_FACTOR if shift else 1 / SCROLL_STEP_FACTOR
+                                scroll_step = round(min(MAX_SCROLL_STEP, max(MIN_SCROLL_STEP, scroll_step * factor)), 2)
+                                print(f'REFRAGMENTED_SCROLL_STEP={scroll_step}', flush=True)
+                            elif action == 'capture' and ev.value == 1:
                                 if game_focused: set_capture(not captured)
                                 elif captured: set_capture(False)
-                            elif ev.code == e.KEY_F9 and ev.value == 1 and game_focused:
+                            elif action == 'scroll_mode' and ev.value == 1 and game_focused:
                                 scroll_zoom = not scroll_zoom
                                 rem[1] = 0.
                                 send_key(e.KEY_I, False)
                                 send_key(e.KEY_K, False)
                                 print(f'Scroll zoom (I/K on wheel): {scroll_zoom}', flush=True)
-                            elif captured and game_focused and ev.value in (0, 1):
-                                if ev.code == e.KEY_TAB: send_key(e.KEY_M, ev.value == 1)
-                                elif ev.code == e.KEY_SPACE: set_z_source('space', ev.value == 1)
+                            elif action in action_output and ev.value in (0, 1):
+                                if ev.value == 0 or (captured and game_focused):
+                                    set_source(action, ('key', ev.code), ev.value == 1)
                         elif kind == 'mouse' and captured and game_focused and path in grabbed_mice:
                             if ev.type == e.EV_REL:
                                 if ev.code == e.REL_X: dx += ev.value
                                 elif ev.code == e.REL_Y: dy += ev.value
                                 elif ev.code == e.REL_WHEEL: wheel += ev.value
                             elif ev.type == e.EV_KEY and ev.value in (0, 1):
-                                if ev.code == e.BTN_RIGHT:
-                                    set_z_source('btn_right', ev.value == 1)
-                                else:
-                                    target = {e.BTN_LEFT: e.KEY_X, e.BTN_MIDDLE: e.KEY_F}.get(ev.code)
-                                    if target: send_key(target, ev.value == 1)
+                                action = button_actions.get(ev.code)
+                                if action in action_output:
+                                    set_source(action, ('button', ev.code), ev.value == 1)
                 except OSError:
                     try: dev.close()
                     except OSError: pass
@@ -319,12 +435,27 @@ def main():
             if captured and game_focused:
                 rem[0] = max(-0.12, min(0.12, rem[0] + dx * args.sensitivity * .003))
                 if scroll_zoom:
-                    rem[1] = max(-0.12, min(0.12, rem[1] - wheel * .05 * args.scroll_step * (-1 if args.invert_y else 1)))
+                    hold = SCROLL_NOTCH_HOLD * args.sensitivity * scroll_step
+                    rem[1] = max(-SCROLL_MAX_HOLD, min(SCROLL_MAX_HOLD, rem[1] - wheel * hold * (-1 if args.invert_y else 1)))
                 else:
                     rem[1] = max(-0.12, min(0.12, rem[1] + dy * args.sensitivity * .003 * (-1 if args.invert_y else 1)))
                 decay = dt * 1.0
                 for idx, neg, pos in [(0, e.KEY_J, e.KEY_L), (1, e.KEY_I, e.KEY_K)]:
-                    v = rem[idx]; send_key(neg, v < -.001); send_key(pos, v > .001)
+                    v = rem[idx]
+                    if v > .001 and tap_key[idx] != pos: v = rem[idx] = max(v, CAMERA_MIN_MOVE)
+                    elif v < -.001 and tap_key[idx] != neg: v = rem[idx] = min(v, -CAMERA_MIN_MOVE)
+                    wanted = pos if v > .001 else neg if v < -.001 else None
+                    # Let a press that has started last its full CAMERA_TAP_HALF before
+                    # stopping or reversing, so the game never sees a cut-short tap.
+                    if not (tap_down[idx] and now < tap_next[idx]):
+                        if wanted != tap_key[idx]:  # started, stopped or reversed: start the taps over
+                            for code in (neg, pos):
+                                if code != wanted: send_key(code, False)
+                            tap_key[idx] = wanted; tap_down[idx] = False; tap_next[idx] = 0.
+                        if wanted is not None and now >= tap_next[idx]:
+                            tap_down[idx] = not tap_down[idx]
+                            send_key(wanted, tap_down[idx])
+                            tap_next[idx] = now + CAMERA_TAP_HALF
                     rem[idx] = max(0., v - decay) if v > 0 else min(0., v + decay)
             elif captured and not game_focused:
                 set_capture(False)
@@ -333,7 +464,8 @@ def main():
         for dev in list(keyboards.values()) + list(mice.values()):
             try: dev.close()
             except OSError: pass
-        ui.close()
+        try: ui.close()
+        except OSError: pass
 
 if __name__ == '__main__':
     main()
@@ -358,6 +490,7 @@ EOF
         exit 1
     fi
 
+    rm -f -- "$legacy_sudoers_file"
     if [ "$mode" = '--install-passwordless' ]; then
         configure_passwordless_sudo
     else
@@ -367,32 +500,76 @@ EOF
     echo 'Wayland worker installed. Run refragmented-linux.py as your normal desktop user.'
 }
 
+worker_running() {
+    # Match by effective user, real user, or the worker's path, so a worker started through
+    # sudo is found however it was launched.
+    if getent passwd "$account" >/dev/null; then
+        pgrep -u "$account" >/dev/null 2>&1 && return 0
+        pgrep -U "$account" >/dev/null 2>&1 && return 0
+    fi
+    pgrep -f "$worker_file" >/dev/null 2>&1
+}
+
+refuse_if_running() {
+    if worker_running; then
+        echo 'The Wayland worker is running. Quit refragmented-linux.py (or press Ctrl+C in its terminal),' >&2
+        echo 'wait a few seconds for the worker to exit, then run this command again. Nothing was changed.' >&2
+        exit 1
+    fi
+}
+
 do_uninstall() {
     require_root '--uninstall'
 
     if getent passwd "$account" >/dev/null; then
         verify_account_safety
-        if pgrep -u "$account" >/dev/null; then
-            echo 'Stop the running Wayland worker before uninstalling.' >&2
+    fi
+    refuse_if_running
+
+    # Remove the account first: if that fails, nothing else has been changed yet.
+    if getent passwd "$account" >/dev/null; then
+        if ! userdel "$account"; then
+            echo "Could not remove the '$account' account (is a worker still running?). Nothing else was changed." >&2
             exit 1
         fi
     fi
-
-    rm -f -- "$worker_file" "$rule" "$module" "$sudoers_file"
+    if getent group "$account" >/dev/null; then
+        groupdel "$account" || echo "Warning: could not remove the '$account' group." >&2
+    fi
+    rm -f -- "$worker_file" "$rule" "$module" "$sudoers_file" "$legacy_sudoers_file"
     if [ -d "$worker_dir" ]; then
         rmdir "$worker_dir" || true
-    fi
-    if getent passwd "$account" >/dev/null; then
-        userdel "$account"
-    fi
-    if getent group "$account" >/dev/null; then
-        groupdel "$account"
     fi
 
     udevadm control --reload-rules
     udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput
     udevadm settle
     echo 'Wayland worker removed. Existing unrelated input permissions were not modified.'
+}
+
+do_reinstall() {
+    reinstall_flag="$1"
+    require_root "$reinstall_flag"
+
+    # Check requirements first so a failed install never leaves the old worker removed.
+    preflight_install
+    refuse_if_running
+
+    had_passwordless=0
+    if [ -f "$sudoers_file" ]; then
+        had_passwordless=1
+    fi
+
+    echo 'Uninstalling existing Wayland worker components...'
+    do_uninstall
+
+    if [ "$reinstall_flag" = '--reinstall-passwordless' ] || [ "$had_passwordless" -eq 1 ]; then
+        echo 'Reinstalling Wayland worker with passwordless sudoers setup...'
+        do_install '--install-passwordless'
+    else
+        echo 'Reinstalling Wayland worker...'
+        do_install '--install'
+    fi
 }
 
 case "${1:-}" in
@@ -415,6 +592,13 @@ case "${1:-}" in
         fi
         do_install "$1"
         ;;
+    --reinstall|--reinstall-passwordless)
+        if [ "$#" -gt 1 ]; then
+            echo "Unexpected argument: $2" >&2
+            exit 1
+        fi
+        do_reinstall "$1"
+        ;;
     --uninstall)
         if [ "$#" -gt 1 ]; then
             echo "Unexpected argument: $2" >&2
@@ -424,7 +608,7 @@ case "${1:-}" in
         ;;
     *)
         echo "Unknown option: $1" >&2
-        echo "Run './$(basename "$0") --help' for usage." >&2
+        echo "Run 'sh $(basename "$0") --help' for usage." >&2
         exit 1
         ;;
 esac
