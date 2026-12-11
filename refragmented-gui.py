@@ -1,0 +1,1696 @@
+#!/usr/bin/env python3
+"""Optional settings window for refragmented-linux.py (the ReFragmented companion).
+
+Everything here is also available from the command line: this window reads and writes the same
+config.json through the companion's own code, and runs the companion's command-line actions for
+everything else. Close it any time; the game and the helper never need it.
+
+Needs Tk (tkinter), which SteamOS and most desktops already have. Run it with:
+    python3 refragmented-gui.py
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import os
+import queue
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+GUI_VERSION = "4.15"
+COMPANION_NAME = "refragmented-linux.py"
+
+TK_MISSING_HELP = (
+    "The settings window needs Tk for Python (tkinter), which is not installed.\n"
+    "  Debian, Ubuntu, Mint, Pop!_OS: sudo apt install python3-tk\n"
+    "  Fedora: sudo dnf install python3-tkinter\n"
+    "  Arch, Manjaro, CachyOS: sudo pacman -S tk\n"
+    "  openSUSE: sudo zypper install python3-tk\n"
+    "SteamOS already includes it. Everything in the window also works from the command line:\n"
+    "  python3 refragmented-linux.py --help"
+)
+
+
+def load_companion(path: Path | None = None):
+    """Import refragmented-linux.py (next to this file unless a path is given) as a module."""
+    path = (path or Path(__file__).resolve().parent / COMPANION_NAME).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{COMPANION_NAME} was not found at {path}")
+    spec = importlib.util.spec_from_file_location("refragmented_companion", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up while the file runs
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
+    return module
+
+
+# --- Settings model (no Tk here, so it can be tested without a display) ---
+
+SLIDER_LABELS = {"sensitivity": "Mouse sensitivity", "scroll_step": "Scroll speed",
+                 "game_camera_speed": "Game camera speed"}
+
+
+def slider_ranges(rf) -> dict[str, tuple[float, float, float, float, float, float]]:
+    """key -> (slider min, slider max, typed min, typed max, step, default), from the companion's limits."""
+    low, high = rf.GAME_CAMERA_SPEED_RANGE
+    return {
+        # Typed values may go past the slider, up to the command line's own limit.
+        "sensitivity": (0.1, 10.0, 0.01, rf.MAX_SENSITIVITY, 0.05, rf.DEFAULT_SENSITIVITY),
+        "scroll_step": (rf.MIN_SCROLL_STEP, rf.MAX_SCROLL_STEP, 0.01, rf.MAX_SCROLL_STEP, 0.05,
+                        rf.DEFAULT_SCROLL_STEP),
+        "game_camera_speed": (low, high, low, high, 0.05, 1.0),
+    }
+
+
+def values_from_config(rf, saved: dict) -> dict:
+    """The window's values for a loaded config.json (load_saved_config output)."""
+    runner = saved.get("runner")
+    if not runner or runner.lower() == "auto":
+        runner_choice = "auto"
+    elif runner.lower() in ("wine", "proton"):
+        runner_choice = runner.lower()
+    else:
+        runner_choice = runner
+    if runner and runner.lower() == "proton" and saved.get("proton_path"):
+        runner_choice = saved["proton_path"]  # the earlier format: kind plus a Proton build folder
+    speed = saved.get("game_camera_speed")
+    return {
+        "sensitivity": saved.get("sensitivity", rf.DEFAULT_SENSITIVITY),
+        "scroll_step": saved.get("scroll_step", rf.DEFAULT_SCROLL_STEP),
+        "invert_y": saved.get("invert_y", False),
+        "scroll_zoom": saved.get("scroll_zoom", False),
+        "camera_keys": saved.get("camera_keys", "hold"),
+        "camera_feel": saved.get("camera_feel", "follow"),
+        "block_real_keys": saved.get("block_real_keys", "off"),
+        "backend": saved.get("backend", "auto"),
+        "title": saved.get("title", ""),
+        "game_speed_enabled": speed is not None,
+        "game_camera_speed": speed if speed is not None else 1.0,
+        "runner": runner_choice,
+        "wine_prefix": saved.get("wine_prefix", ""),
+        "install_dir": saved.get("install_dir", ""),
+        "steam_path": saved.get("steam_path", ""),
+        "bindings": rf.load_bindings(saved.get("bindings")),
+        "logs": saved.get("logs", True),
+    }
+
+
+class ValidationError(ValueError):
+    pass
+
+
+def check_number(rf, key: str, value) -> float:
+    _smin, _smax, low, high, _step, _default = slider_ranges(rf)[key]
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValidationError(f"{SLIDER_LABELS[key]}: '{value}' is not a number") from None
+    if not (low <= number <= high):
+        raise ValidationError(f"{SLIDER_LABELS[key]} must be between {low:g} and {high:g}")
+    return round(number, 2)
+
+
+def config_changes(rf, values: dict) -> dict:
+    """The config.json keys for these values (None removes a key). Raises ValidationError."""
+    changes: dict = {
+        "sensitivity": check_number(rf, "sensitivity", values["sensitivity"]),
+        "scroll_step": check_number(rf, "scroll_step", values["scroll_step"]),
+        "invert_y": bool(values["invert_y"]),
+        "scroll_zoom": bool(values["scroll_zoom"]),
+        "game_camera_speed": (check_number(rf, "game_camera_speed", values["game_camera_speed"])
+                              if values["game_speed_enabled"] else None),
+    }
+    for key, allowed in (("camera_keys", rf.CAMERA_KEY_MODES), ("camera_feel", rf.CAMERA_FEELS),
+                         ("block_real_keys", rf.BLOCK_MODES), ("backend", ("auto", "x11", "evdev"))):
+        if values[key] not in allowed:
+            raise ValidationError(f"{key}: choose one of {', '.join(allowed)}")
+        changes[key] = values[key]
+    changes["title"] = values["title"].strip() or None
+    changes["logs"] = None if values.get("logs", True) else False  # only "off" is stored
+    for key in ("wine_prefix", "install_dir", "steam_path"):
+        text = str(values[key]).strip()
+        changes[key] = str(Path(text).expanduser().absolute()) if text else None
+
+    runner = str(values["runner"]).strip()
+    for key in ("runner", "runner_name", "runner_kind", "proton_path"):
+        changes[key] = None
+    if runner in ("wine", "proton"):
+        changes["runner"] = runner
+    elif runner and runner != "auto":
+        steam = Path(changes["steam_path"]) if changes["steam_path"] else None
+        try:
+            found = rf.runner_from_path(Path(runner), steam)
+        except rf.ToolError as exc:
+            raise ValidationError(f"Runner: {exc}") from None
+        changes["runner"] = str(found.executable)
+        changes["runner_name"] = found.name
+        changes["runner_kind"] = found.kind
+        changes["proton_path"] = str(found.executable.parent) if found.kind == "proton" else None
+    try:
+        rf.check_binding_conflicts(values["bindings"])
+        for action, names in values["bindings"].items():
+            rf.parse_binding_inputs(action, list(names) or ["none"])
+    except rf.BindingError as exc:
+        raise ValidationError(f"Key bindings: {exc}") from None
+    return changes
+
+
+def save_values(rf, values: dict) -> dict:
+    """Write the values to config.json with the companion's own functions. Returns the changes."""
+    changes = config_changes(rf, values)
+    if not rf.update_saved_settings(changes):
+        raise ValidationError(f"could not write {rf.CONFIG_PATH} (see the terminal for the reason)")
+    rf.save_bindings(values["bindings"])
+    return changes
+
+
+def cli_args_for(values: dict, include_paths: bool = True) -> list[str]:
+    """Command-line options with the same effect as these values (for --save-only, --check-only, ...)."""
+    args = ["--sensitivity", f"{float(values['sensitivity']):g}",
+            "--scroll-step", f"{float(values['scroll_step']):g}",
+            "--invert-y" if values["invert_y"] else "--no-invert-y",
+            "--scroll-zoom" if values["scroll_zoom"] else "--no-scroll-zoom",
+            "--camera-keys", values["camera_keys"], "--camera-feel", values["camera_feel"],
+            "--block-real-keys", values["block_real_keys"], "--backend", values["backend"],
+            "--game-camera-speed",
+            f"{float(values['game_camera_speed']):g}" if values["game_speed_enabled"] else "off"]
+    args.append("--logs" if values.get("logs", True) else "--no-logs")
+    if values["title"].strip():
+        args += ["--title", values["title"].strip()]
+    if include_paths:
+        for key in ("wine_prefix", "install_dir", "steam_path"):
+            if str(values[key]).strip():
+                args += ["--" + key.replace("_", "-"), str(values[key]).strip()]
+        if values["runner"] not in ("", "auto"):
+            args += ["--runner", str(values["runner"])]
+    return args
+
+
+def bind_args_for(rf, bindings: dict) -> list[str]:
+    """--bind options for the changed actions, or --reset-bindings when nothing differs."""
+    changed = [a for a in rf.ACTIONS if tuple(bindings[a]) != rf.DEFAULT_BINDINGS[a]]
+    if not changed:
+        return ["--reset-bindings"]
+    out: list[str] = []
+    for action in changed:
+        out += ["--bind", f"{action}={','.join(bindings[action]) or 'none'}"]
+    return out
+
+
+def equivalent_commands(rf, values: dict) -> list[str]:
+    base = f"python3 {COMPANION_NAME}"
+    return [f"{base} --save-only {shlex.join(cli_args_for(values))}",
+            f"{base} {shlex.join(bind_args_for(rf, values['bindings']))}"]
+
+
+def comparable(values: dict) -> dict:
+    out = dict(values)
+    out["bindings"] = {k: tuple(v) for k, v in values["bindings"].items()}
+    for key in ("sensitivity", "scroll_step", "game_camera_speed"):
+        try:
+            out[key] = round(float(values[key]), 2)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+# Tk key names (X11 keysyms) and mouse buttons -> the companion's input names.
+def tk_input_names(rf) -> tuple[dict[str, str], dict[int, str]]:
+    keys: dict[str, str] = {}
+    buttons: dict[int, str] = {}
+    for name, (x11, _code) in rf.INPUTS.items():
+        if isinstance(x11, tuple):
+            buttons[x11[1]] = name
+        else:
+            keys[x11] = name
+    return keys, buttons
+
+
+def input_for_key(rf, keysym: str) -> tuple[str | None, str]:
+    """(input name or None, message) for a key pressed in the key capture window."""
+    keys, _buttons = tk_input_names(rf)
+    if keysym in ("Shift_L", "Shift_R", "Control_L", "Control_R"):
+        return None, "Shift and Ctrl change the scroll speed together with F9, so they can't be bound."
+    if keysym in ("Escape", "Print"):
+        return None, f"{keysym} is never bound."
+    name = keys.get(keysym) or (keys.get(keysym.lower()) if len(keysym) == 1 else None)
+    if name is None:
+        if keysym.startswith("KP_"):
+            return None, f"'{keysym}' isn't available; turn Num Lock on for the keypad digits."
+        return None, f"'{keysym}' isn't one of the keys the helper can read. Pick from the list instead."
+    if name in rf.RESERVED_KEYS:
+        return None, f"'{name.upper() if len(name) == 1 else name}' is used by the game itself and can't be bound."
+    return name, ""
+
+
+def find_terminal() -> list[str] | None:
+    """A terminal emulator command prefix that runs the arguments after it, or None."""
+    for prefix in (["konsole", "-e"], ["gnome-terminal", "--"], ["kgx", "--"], ["xfce4-terminal", "-x"],
+                   ["mate-terminal", "-x"], ["kitty"], ["alacritty", "-e"], ["foot"],
+                   ["wezterm", "start", "--"], ["xterm", "-e"], ["x-terminal-emulator", "-e"]):
+        if shutil.which(prefix[0]):
+            return prefix
+    return None
+
+
+def in_terminal(terminal: list[str], command: list[str]) -> list[str]:
+    script = (f"{shlex.join(command)}; status=$?; echo; "
+              "echo \"Finished (exit status $status). Press Enter to close this window.\"; read -r _")
+    return terminal + ["bash", "-c", script]
+
+
+# --- The window ---
+
+DARK = {
+    "bg": "#12141c", "panel": "#191c27", "card_solid": "#202432", "line": "#2c3142",
+    "text": "#e7e9f0", "muted": "#9aa1b6", "accent": "#4fd1c5", "accent_dark": "#2a8f87", "accent_hover": "#6fe0d6",
+    "accent_fg": "#0b1416", "accent2": "#8b7cf6", "ok": "#5fd38d", "warn": "#f2b84b", "error": "#f0616d",
+    "info": "#7f88a3", "field": "#151822", "chip": "#2b3145", "chip_hover": "#363d56", "knob": "#ffffff",
+    "danger_bg": "#4a2530", "danger_fg": "#ffd7dc", "danger_hover": "#5e2b37", "danger_press": "#7a2a38",
+    "select_fg": "#ffffff",
+}
+LIGHT = {
+    "bg": "#f3f4f8", "panel": "#e6e9f0", "card_solid": "#ffffff", "line": "#d3d8e2",
+    "text": "#1b1f2c", "muted": "#596075", "accent": "#0f8f86", "accent_dark": "#0b6f68", "accent_hover": "#12a59b",
+    "accent_fg": "#ffffff", "accent2": "#6a5ae0", "ok": "#1d8a4b", "warn": "#a8660f", "error": "#c9303e",
+    "info": "#737a90", "field": "#eef0f5", "chip": "#e2e6ee", "chip_hover": "#d3d8e3", "knob": "#ffffff",
+    "danger_bg": "#fbe3e6", "danger_fg": "#9b1c2b", "danger_hover": "#f6cdd3", "danger_press": "#efb3bc",
+    "select_fg": "#ffffff",
+}
+COLORS = dict(DARK)
+THEMES = ("system", "light", "dark")
+
+
+def _run_quiet(cmd: list[str], timeout: float = 3) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def portal_color_scheme(run=_run_quiet) -> int | None:
+    """The desktop's colour preference through the XDG desktop portal (GNOME, KDE Plasma, COSMIC and
+    others): 1 dark, 2 light, 0 no preference, None if the portal can't be asked."""
+    args = ("org.freedesktop.appearance", "color-scheme")
+    out = ""
+    if shutil.which("gdbus"):
+        out = run(["gdbus", "call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop",
+                   "--object-path", "/org/freedesktop/portal/desktop",
+                   "--method", "org.freedesktop.portal.Settings.Read", *args])
+    elif shutil.which("dbus-send"):
+        out = run(["dbus-send", "--session", "--print-reply=literal", "--reply-timeout=2000",
+                   "--dest=org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                   "org.freedesktop.portal.Settings.Read", f"string:{args[0]}", f"string:{args[1]}"])
+    import re
+    match = re.search(r"uint32\s+(\d+)", out)
+    return int(match.group(1)) if match else None
+
+
+def kde_is_dark(home: Path) -> bool | None:
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "kdeglobals"
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Colors:Window]" and line.startswith("BackgroundNormal="):
+            try:
+                r, g, b = (int(x) for x in line.split("=", 1)[1].split(",")[:3])
+            except ValueError:
+                break
+            return (0.299 * r + 0.587 * g + 0.114 * b) < 128
+    match = next((ln for ln in text.splitlines() if ln.startswith("ColorScheme=")), "")
+    return ("dark" in match.lower()) if match else None
+
+
+def detect_dark_mode(env=None, home: Path | None = None, run=_run_quiet) -> bool:
+    """True when the desktop prefers a dark look. Asks the desktop portal first, then reads the
+    desktop's own setting (COSMIC, KDE Plasma, GNOME and GTK desktops, Xfce). Light when unknown."""
+    env = os.environ if env is None else env
+    home = home or Path.home()
+    scheme = portal_color_scheme(run)
+    if scheme in (1, 2):
+        return scheme == 1
+    desktop = env.get("XDG_CURRENT_DESKTOP", "").lower()
+    config = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+    if "cosmic" in desktop or (config / "cosmic/com.system76.CosmicTheme.Mode/v1/is_dark").is_file():
+        try:
+            return (config / "cosmic/com.system76.CosmicTheme.Mode/v1/is_dark").read_text().strip() == "true"
+        except OSError:
+            pass
+    if "kde" in desktop or "plasma" in desktop:
+        dark = kde_is_dark(home)
+        if dark is not None:
+            return dark
+    gtk_theme = env.get("GTK_THEME", "").lower()
+    if gtk_theme:
+        return "dark" in gtk_theme
+    if shutil.which("gsettings"):
+        scheme_text = run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]).lower()
+        if "prefer-dark" in scheme_text:
+            return True
+        if "prefer-light" in scheme_text:
+            return False
+        theme = run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"]).lower()
+        if theme.strip():
+            return "dark" in theme
+    if "xfce" in desktop and shutil.which("xfconf-query"):
+        return "dark" in run(["xfconf-query", "-c", "xsettings", "-p", "/Net/ThemeName"]).lower()
+    dark = kde_is_dark(home)  # Plasma's file can be the only hint under some sessions
+    return bool(dark)
+
+
+def palette_for(theme: str) -> dict:
+    if theme == "dark":
+        return dict(DARK)
+    if theme == "light":
+        return dict(LIGHT)
+    return dict(DARK if detect_dark_mode() else LIGHT)
+
+
+def run_gui(rf, companion: Path, theme: str | None = None) -> int:
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import filedialog, messagebox, ttk
+
+    c = COLORS
+    ranges = slider_ranges(rf)
+
+    class ToggleSwitch(tk.Canvas):
+        """A pill-shaped on/off switch bound to a BooleanVar."""
+
+        def __init__(self, parent, variable: tk.BooleanVar, command=None):
+            super().__init__(parent, width=48, height=26, highlightthickness=0, bd=0, bg=c["card_solid"],
+                             cursor="hand2", takefocus=1)
+            self.variable, self.command = variable, command
+            self.bind("<Button-1>", self.toggle)
+            self.bind("<space>", self.toggle)
+            self.bind("<Return>", self.toggle)
+            self.bind("<FocusIn>", lambda _e: self.draw())
+            self.bind("<FocusOut>", lambda _e: self.draw())
+            variable.trace_add("write", lambda *_: self.draw())
+            self.draw()
+
+        def toggle(self, _event=None):
+            if str(self.cget("state")) == "disabled":
+                return
+            self.variable.set(not self.variable.get())
+            if self.command:
+                self.command()
+
+        def draw(self):
+            self.delete("all")
+            on = bool(self.variable.get())
+            track = c["accent"] if on else c["line"]
+            if self.focus_get() is self:
+                self.create_oval(0, 0, 26, 26, fill=c["accent2"], outline="")
+                self.create_oval(22, 0, 48, 26, fill=c["accent2"], outline="")
+                self.create_rectangle(13, 0, 35, 26, fill=c["accent2"], outline="")
+            self.create_oval(2, 2, 24, 24, fill=track, outline="")
+            self.create_oval(24, 2, 46, 24, fill=track, outline="")
+            self.create_rectangle(13, 2, 35, 24, fill=track, outline="")
+            x = 26 if on else 4
+            self.create_oval(x, 4, x + 18, 22, fill=c["knob"] if on else c["muted"], outline="")
+
+    class ScrollFrame(ttk.Frame):
+        """A vertically scrolling area (for small screens such as the Steam Deck's 1280x800)."""
+
+        def __init__(self, parent):
+            super().__init__(parent, style="Bg.TFrame")
+            self.canvas = tk.Canvas(self, bg=c["bg"], highlightthickness=0, bd=0)
+            bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+            self.inner = ttk.Frame(self.canvas, style="Bg.TFrame", padding=(18, 14, 18, 18))
+            self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+            self.window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+            self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.window, width=e.width), add="+")
+            self.canvas.configure(yscrollcommand=bar.set)
+            self.canvas.pack(side="left", fill="both", expand=True)
+            bar.pack(side="right", fill="y")
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(seq, self._wheel, add="+")
+
+        def _wheel(self, event):
+            try:
+                if not self.winfo_exists() or not self.winfo_viewable():
+                    return
+            except tk.TclError:
+                return
+            widget = event.widget
+            while widget is not None:
+                if widget is self:
+                    break
+                widget = getattr(widget, "master", None)
+            else:
+                return
+            if self.canvas.yview() == (0.0, 1.0):
+                return
+            step = -1 if getattr(event, "num", 0) == 4 or getattr(event, "delta", 0) > 0 else 1
+            self.canvas.yview_scroll(step * 2, "units")
+
+    class App:
+        def __init__(self, root: tk.Tk):
+            self.root = root
+            self.proc: subprocess.Popen | None = None
+            self.output: queue.Queue = queue.Queue()
+            self.tail: tuple[Path, int] | None = None
+            self.runners = []
+            self.loading = False
+            saved_theme = rf.load_saved_config().get("gui_theme", "system")
+            self.theme = tk.StringVar(value=theme or saved_theme)
+            c.clear()
+            c.update(palette_for(self.theme.get()))
+            self.setup_style()
+            root.title("ReFragmented Companion Settings")
+            root.configure(bg=c["bg"])
+            width = min(1240, max(900, root.winfo_screenwidth() - 40))
+            height = min(860, max(600, root.winfo_screenheight() - 70))
+            root.geometry(f"{width}x{height}")
+            root.minsize(860, 560)
+            self.vars: dict[str, tk.Variable] = {}
+            self.sliders: dict[str, ttk.Frame] = {}
+            self.bindings: dict[str, tuple[str, ...]] = {}
+            self.build()
+            self.reload(initial=True)
+            root.protocol("WM_DELETE_WINDOW", self.close)
+            root.after(80, self.pump_output)
+
+        # Look and feel
+        def setup_style(self):
+            families = set(tkfont.families())
+            family = next((f for f in ("Noto Sans", "Cantarell", "Inter", "Ubuntu", "DejaVu Sans") if f in families),
+                          None)
+            for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+                font = tkfont.nametofont(name)
+                font.configure(size=11, **({"family": family} if family else {}))
+            base = tkfont.nametofont("TkDefaultFont").actual()
+            self.f_title = tkfont.Font(family=base["family"], size=14, weight="bold")
+            self.f_head = tkfont.Font(family=base["family"], size=13, weight="bold")
+            self.f_bold = tkfont.Font(family=base["family"], size=11, weight="bold")
+            self.f_small = tkfont.Font(family=base["family"], size=10)
+            self.f_value = tkfont.Font(family=base["family"], size=12, weight="bold")
+            mono = "DejaVu Sans Mono" if "DejaVu Sans Mono" in families else "TkFixedFont"
+            self.f_mono = tkfont.Font(family=mono, size=10) if mono != "TkFixedFont" else tkfont.nametofont(mono)
+
+            s = ttk.Style(self.root)
+            s.theme_use("clam")
+            s.configure(".", background=c["bg"], foreground=c["text"], fieldbackground=c["field"],
+                        bordercolor=c["line"], lightcolor=c["line"], darkcolor=c["line"], troughcolor=c["field"],
+                        focuscolor=c["accent2"], selectbackground=c["accent_dark"], selectforeground=c["select_fg"],
+                        insertcolor=c["text"], arrowcolor=c["text"])
+            s.configure("Bg.TFrame", background=c["bg"])
+            s.configure("Header.TFrame", background=c["panel"])
+            s.configure("Card.TFrame", background=c["card_solid"], relief="flat")
+            s.configure("TLabel", background=c["bg"], foreground=c["text"])
+            s.configure("Header.TLabel", background=c["panel"], foreground=c["text"], font=self.f_title)
+            s.configure("Sub.TLabel", background=c["panel"], foreground=c["muted"])
+            s.configure("Card.TLabel", background=c["card_solid"], foreground=c["text"])
+            s.configure("CardHead.TLabel", background=c["card_solid"], foreground=c["accent"], font=self.f_head)
+            s.configure("CardBold.TLabel", background=c["card_solid"], foreground=c["text"], font=self.f_bold)
+            s.configure("Muted.TLabel", background=c["card_solid"], foreground=c["muted"], font=self.f_small)
+            s.configure("BgMuted.TLabel", background=c["bg"], foreground=c["muted"], font=self.f_small)
+            s.configure("BgBold.TLabel", background=c["bg"], foreground=c["text"], font=self.f_bold)
+            s.configure("Value.TLabel", background=c["card_solid"], foreground=c["accent"], font=self.f_value)
+            s.configure("Error.TLabel", background=c["card_solid"], foreground=c["error"])
+            s.configure("Status.TLabel", background=c["panel"], foreground=c["muted"])
+            s.configure("Dirty.TLabel", background=c["panel"], foreground=c["warn"], font=self.f_bold)
+            s.configure("Saved.TLabel", background=c["panel"], foreground=c["ok"], font=self.f_bold)
+            s.configure("TNotebook", background=c["panel"], borderwidth=0, tabmargins=(14, 6, 14, 0))
+            s.configure("TNotebook.Tab", background=c["panel"], foreground=c["muted"], padding=(18, 9),
+                        borderwidth=0, font=self.f_bold, bordercolor=c["panel"], lightcolor=c["panel"],
+                        darkcolor=c["panel"])
+            s.map("TNotebook.Tab", background=[("selected", c["bg"]), ("active", c["card_solid"])],
+                  bordercolor=[("selected", c["bg"]), ("!selected", c["panel"])],
+                  lightcolor=[("selected", c["bg"]), ("!selected", c["panel"])],
+                  darkcolor=[("selected", c["bg"]), ("!selected", c["panel"])],
+                  foreground=[("selected", c["accent"]), ("active", c["text"])])
+            s.configure("TButton", background=c["chip"], foreground=c["text"], padding=(14, 7), borderwidth=0,
+                        focusthickness=1)
+            s.map("TButton", background=[("disabled", c["card_solid"]), ("pressed", c["accent_dark"]),
+                                         ("active", c["chip_hover"])],
+                  foreground=[("disabled", c["info"])])
+            s.configure("Accent.TButton", background=c["accent"], foreground=c["accent_fg"], font=self.f_bold)
+            s.map("Accent.TButton", background=[("disabled", c["line"]), ("pressed", c["accent_dark"]),
+                                                ("active", c["accent_hover"])])
+            s.configure("Danger.TButton", background=c["danger_bg"], foreground=c["danger_fg"], padding=(14, 7))
+            s.map("Danger.TButton", background=[("pressed", c["danger_press"]), ("active", c["danger_hover"])])
+            s.configure("Chip.TButton", background=c["chip"], foreground=c["text"], padding=(10, 4))
+            s.map("Chip.TButton", background=[("active", c["danger_hover"])])
+            s.configure("Small.TButton", padding=(10, 4), font=self.f_small)
+            s.configure("Seg.TRadiobutton", background=c["field"], foreground=c["muted"], padding=(14, 6),
+                        indicatorsize=0, borderwidth=0, font=self.f_bold)
+            s.layout("Seg.TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
+                ("Radiobutton.label", {"sticky": "nswe"})]})])
+            s.map("Seg.TRadiobutton", background=[("selected", c["accent"]), ("active", c["chip"])],
+                  foreground=[("selected", c["accent_fg"]), ("active", c["text"])])
+            s.configure("Card.TCheckbutton", background=c["card_solid"], foreground=c["text"],
+                        indicatorbackground=c["field"], indicatorforeground=c["accent_fg"], upperbordercolor=c["line"],
+                        lowerbordercolor=c["line"])
+            s.map("Card.TCheckbutton", background=[("active", c["card_solid"])],
+                  indicatorbackground=[("selected", c["accent"]), ("!selected", c["field"])])
+            s.configure("Horizontal.TScale", background=c["accent"], troughcolor=c["field"], sliderthickness=20,
+                        borderwidth=0, gripcount=0)
+            s.map("Horizontal.TScale", background=[("active", c["accent_hover"]), ("disabled", c["line"])])
+            s.configure("TEntry", fieldbackground=c["field"], foreground=c["text"], padding=6)
+            s.configure("TSpinbox", fieldbackground=c["field"], foreground=c["text"], padding=4, arrowsize=14)
+            s.configure("TCombobox", fieldbackground=c["field"], foreground=c["text"], padding=5,
+                        background=c["chip"])
+            s.map("TCombobox", fieldbackground=[("readonly", c["field"])], foreground=[("readonly", c["text"])],
+                  selectbackground=[("readonly", c["field"])])
+            self.root.option_add("*TCombobox*Listbox.background", c["field"])
+            self.root.option_add("*TCombobox*Listbox.foreground", c["text"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", c["accent_dark"])
+            self.root.option_add("*TCombobox*Listbox.font", tkfont.nametofont("TkDefaultFont"))
+            s.configure("Treeview", background=c["card_solid"], fieldbackground=c["card_solid"],
+                        foreground=c["text"], rowheight=28, borderwidth=0)
+            s.configure("Treeview.Heading", background=c["panel"], foreground=c["muted"], font=self.f_bold,
+                        borderwidth=0, padding=6)
+            s.map("Treeview", background=[("selected", c["chip"])])
+            s.configure("Vertical.TScrollbar", background=c["chip"], troughcolor=c["bg"], borderwidth=0,
+                        arrowcolor=c["muted"], bordercolor=c["bg"], lightcolor=c["chip"], darkcolor=c["chip"],
+                        gripcount=0, arrowsize=14)
+            s.map("Vertical.TScrollbar", background=[("active", c["chip_hover"])])
+
+        # Layout helpers
+        def card(self, parent, title: str, subtitle: str = "") -> ttk.Frame:
+            outer = ttk.Frame(parent, style="Card.TFrame", padding=(18, 14, 18, 16))
+            ttk.Label(outer, text=title, style="CardHead.TLabel").pack(anchor="w")
+            if subtitle:
+                ttk.Label(outer, text=subtitle, style="Muted.TLabel", wraplength=480,
+                          justify="left").pack(anchor="w", pady=(2, 8))
+            body = ttk.Frame(outer, style="Card.TFrame")
+            body.pack(fill="both", expand=True)
+            outer.body = body
+            return outer
+
+        def setting_text(self, parent, title: str, help_text: str):
+            box = ttk.Frame(parent, style="Card.TFrame")
+            ttk.Label(box, text=title, style="CardBold.TLabel").pack(anchor="w")
+            label = ttk.Label(box, text=help_text, style="Muted.TLabel", wraplength=360, justify="left")
+            label.pack(anchor="w")
+            box.bind("<Configure>", lambda e: label.configure(wraplength=max(200, e.width - 4)), add="+")
+            return box
+
+        def toggle_row(self, parent, key: str, title: str, help_text: str):
+            row = ttk.Frame(parent, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            var = self.vars.setdefault(key, tk.BooleanVar())
+            ToggleSwitch(row, var).pack(side="right", padx=(12, 0))
+            self.setting_text(row, title, help_text).pack(side="left", fill="x", expand=True)
+            var.trace_add("write", lambda *_: self.changed())
+            return row
+
+        def segment_row(self, parent, key: str, title: str, options: list[tuple[str, str, str]]):
+            """options: (value, label, explanation shown when chosen)."""
+            row = ttk.Frame(parent, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            var = self.vars.setdefault(key, tk.StringVar())
+            top = ttk.Frame(row, style="Card.TFrame")
+            top.pack(fill="x")
+            ttk.Label(top, text=title, style="CardBold.TLabel").pack(side="left")
+            seg = tk.Frame(top, bg=c["line"], padx=1, pady=1)
+            seg.pack(side="right")
+            for value, label, _help in options:
+                ttk.Radiobutton(seg, text=label, value=value, variable=var, style="Seg.TRadiobutton",
+                                takefocus=1).pack(side="left", padx=(0, 1))
+            explain = ttk.Label(row, style="Muted.TLabel", wraplength=480, justify="left")
+            explain.pack(anchor="w", pady=(4, 0))
+            row.bind("<Configure>", lambda e: explain.configure(wraplength=max(200, e.width - 4)), add="+")
+            helps = {value: help_text for value, _label, help_text in options}
+
+            def update(*_):
+                explain.configure(text=helps.get(var.get(), ""))
+                self.changed()
+            var.trace_add("write", update)
+            return row
+
+        def slider_row(self, parent, key: str, title: str, help_text: str, fmt: str = "{:.2f}"):
+            smin, smax, low, high, step, default = ranges[key]
+            row = ttk.Frame(parent, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            var = self.vars.setdefault(key, tk.StringVar())
+            top = ttk.Frame(row, style="Card.TFrame")
+            top.pack(fill="x")
+            ttk.Label(top, text=title, style="CardBold.TLabel").pack(side="left")
+            spin = ttk.Spinbox(top, from_=low, to=high, increment=step, textvariable=var, width=7,
+                               justify="right", format="%.2f")
+            spin.pack(side="right")
+            ttk.Label(top, text=f"default {default:g}", style="Muted.TLabel").pack(side="right", padx=10)
+            scale_var = tk.DoubleVar()
+            line = ttk.Frame(row, style="Card.TFrame")
+            line.pack(fill="x", pady=(6, 0))
+            ttk.Label(line, text=f"{smin:g}", style="Muted.TLabel", width=4).pack(side="left")
+            scale = ttk.Scale(line, from_=smin, to=smax, variable=scale_var, orient="horizontal")
+            scale.pack(side="left", fill="x", expand=True, padx=6)
+            ttk.Label(line, text=f"{smax:g}", style="Muted.TLabel", width=4, anchor="e").pack(side="left")
+            note = (f"Slider {smin:g} to {smax:g}" + (f"; type up to {high:g}" if high > smax else "")
+                    + (f" (lowest {low:g})" if low < smin else ""))
+            ttk.Label(row, text=f"{help_text}  {note}.", style="Muted.TLabel", wraplength=480,
+                      justify="left").pack(anchor="w", pady=(4, 0))
+            error = ttk.Label(row, text="", style="Error.TLabel")
+            guard = {"busy": False}
+
+            def from_scale(*_):
+                if guard["busy"]:
+                    return
+                guard["busy"] = True
+                snapped = round(round(scale_var.get() / step) * step, 2)
+                var.set(fmt.format(snapped))
+                guard["busy"] = False
+
+            def from_text(*_):
+                if guard["busy"]:
+                    return
+                guard["busy"] = True
+                try:
+                    value = check_number(rf, key, var.get())
+                    scale_var.set(min(smax, max(smin, value)))
+                    error.pack_forget()
+                except ValidationError as exc:
+                    error.configure(text=str(exc))
+                    error.pack(anchor="w")
+                guard["busy"] = False
+                self.changed()
+            scale_var.trace_add("write", from_scale)
+            var.trace_add("write", from_text)
+            row.controls = (spin, scale)
+            self.sliders[key] = row
+            return row
+
+        def path_row(self, parent, key: str, title: str, help_text: str, placeholder: str = ""):
+            row = ttk.Frame(parent, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            var = self.vars.setdefault(key, tk.StringVar())
+            ttk.Label(row, text=title, style="CardBold.TLabel").pack(anchor="w")
+            line = ttk.Frame(row, style="Card.TFrame")
+            line.pack(fill="x", pady=(3, 0))
+            entry = ttk.Entry(line, textvariable=var)
+            entry.pack(side="left", fill="x", expand=True)
+
+            def browse():
+                start = Path(var.get().strip() or Path.home()).expanduser()
+                chosen = filedialog.askdirectory(parent=self.root, title=title,
+                                                 initialdir=str(start if start.is_dir() else Path.home()))
+                if chosen:
+                    var.set(chosen)
+            ttk.Button(line, text="Browse…", command=browse, style="Small.TButton").pack(side="left", padx=(8, 0))
+            ttk.Button(line, text="Clear", command=lambda: var.set(""), style="Small.TButton").pack(side="left",
+                                                                                                    padx=(6, 0))
+            ttk.Label(row, text=help_text + (f"  Empty: {placeholder}." if placeholder else ""),
+                      style="Muted.TLabel", wraplength=900, justify="left").pack(anchor="w", pady=(3, 0))
+            var.trace_add("write", lambda *_: self.changed())
+            return row
+
+        # Window
+        def build(self):
+            header = ttk.Frame(self.root, style="Header.TFrame", padding=(16, 7, 16, 7))
+            header.pack(fill="x")
+            ttk.Label(header, text="ReFragmented Companion", style="Header.TLabel").pack(side="left")
+            ttk.Label(header, text=f"  settings {GUI_VERSION}", style="Sub.TLabel").pack(side="left", pady=(4, 0))
+            self.launch_button = ttk.Button(header, text="▶ Launch game", command=self.launch)
+            self.launch_button.pack(side="right", padx=(4, 0))
+            self.save_button = ttk.Button(header, text="Save settings", style="Accent.TButton", command=self.save)
+            self.save_button.pack(side="right", padx=4)
+            ttk.Button(header, text="Revert", command=self.revert).pack(side="right", padx=4)
+            self.status = ttk.Label(header, text="", style="Status.TLabel")
+            self.status.pack(side="right", padx=(0, 12))
+            self.root.bind_all("<Control-s>", lambda _e: self.save())
+
+            # Output: a bar at the bottom that opens a resizable pane, shown by itself when a command runs.
+            bar = ttk.Frame(self.root, style="Header.TFrame", padding=(16, 3))
+            bar.pack(side="bottom", fill="x")
+            self.output_toggle = ttk.Button(bar, text="▴ Output", style="Small.TButton", command=self.toggle_output)
+            self.output_toggle.pack(side="left")
+            self.output_hint = ttk.Label(bar, text=f"Settings file: {rf.CONFIG_PATH}", style="Status.TLabel",
+                                         font=self.f_small)
+            self.output_hint.pack(side="left", padx=10)
+            self.stop_button = ttk.Button(bar, text="Stop", style="Small.TButton", command=self.stop,
+                                          state="disabled")
+            self.stop_button.pack(side="right")
+            ttk.Button(bar, text="Clear", style="Small.TButton",
+                       command=lambda: self.console.delete("1.0", "end")).pack(side="right", padx=6)
+
+            self.paned = ttk.Panedwindow(self.root, orient="vertical")
+            self.paned.pack(fill="both", expand=True)
+            self.notebook = ttk.Notebook(self.paned)
+            self.paned.add(self.notebook, weight=1)
+            self.output_box = ttk.Frame(self.paned, style="Card.TFrame")
+            self.console = tk.Text(self.output_box, bg=c["field"], fg=c["text"], insertbackground=c["text"],
+                                   font=self.f_mono, relief="flat", height=10, wrap="word", padx=10, pady=8,
+                                   selectbackground=c["accent_dark"], highlightthickness=0)
+            self.console.tag_configure("cmd", foreground=c["accent"])
+            self.console.tag_configure("err", foreground=c["error"])
+            self.console.tag_configure("note", foreground=c["muted"])
+            cbar = ttk.Scrollbar(self.output_box, orient="vertical", command=self.console.yview)
+            self.console.configure(yscrollcommand=cbar.set)
+            self.console.pack(side="left", fill="both", expand=True)
+            cbar.pack(side="right", fill="y")
+            self.output_shown = False
+            self.build_controls()
+            self.build_keys()
+            self.build_game()
+            self.build_checks()
+            self.build_tools()
+
+        def toggle_output(self, show: bool | None = None):
+            show = (not self.output_shown) if show is None else show
+            if show == self.output_shown:
+                return
+            if show:
+                self.paned.add(self.output_box, weight=1)
+                self.root.update_idletasks()
+                total = self.paned.winfo_height()
+                with contextlib.suppress(tk.TclError):
+                    self.paned.sashpos(0, max(200, int(total * 0.62)))
+            else:
+                self.paned.forget(self.output_box)
+            self.output_shown = show
+            self.output_toggle.configure(text="▾ Output" if show else "▴ Output")
+
+        def build_controls(self):
+            tab = ScrollFrame(self.notebook)
+            self.notebook.add(tab, text="  Controls  ")
+            grid = tab.inner
+            grid.columnconfigure(0, weight=1, uniform="col")
+            grid.columnconfigure(1, weight=1, uniform="col")
+
+            look = self.card(grid, "Mouse look", "F8 in game turns mouse look on and off.")
+            look.grid(row=0, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
+            self.slider_row(look.body, "sensitivity", "Mouse sensitivity",
+                            "How far the camera turns for a mouse movement.")
+            self.toggle_row(look.body, "invert_y", "Invert up/down",
+                            "Swap the zoom direction of up and down mouse movement.")
+            self.segment_row(look.body, "camera_feel", "Camera feel", [
+                ("follow", "Follow", "The camera turns while the mouse or trackpad moves, and stops when it stops."),
+                ("stick", "Stick", "Steam Deck: the right trackpad works like a stick. Touch left or right of "
+                                   "its centre to keep turning until you lift or return to the centre. "
+                                   "X11 only; elsewhere it works like Follow."),
+            ])
+            self.segment_row(look.body, "camera_keys", "Camera keys", [
+                ("hold", "Hold", "Hold the camera keys while you keep moving, like holding them on a keyboard. "
+                                 "Smoothest, and the default."),
+                ("tap", "Tap", "Short taps for each movement (the behaviour before 4.11)."),
+            ])
+
+            right = ttk.Frame(grid, style="Bg.TFrame")
+            right.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(9, 0))
+            scroll = self.card(right, "Scroll wheel", "F9 in game moves zoom to the scroll wheel; "
+                                                      "Shift+F9 / Ctrl+F9 scroll faster / slower.")
+            scroll.pack(fill="x", pady=(0, 18))
+            self.toggle_row(scroll.body, "scroll_zoom", "Scroll zoom at start",
+                            "Start with zoom on the scroll wheel, so the mouse only turns left and right.")
+            self.slider_row(scroll.body, "scroll_step", "Scroll speed",
+                            "How much each wheel notch zooms, relative to mouse sensitivity.")
+
+            game = self.card(right, "Game camera speed",
+                             "The game's own Camera rotation sensitivity, written to its settings.xml "
+                             "before launch (backed up the first time). Higher turns faster.")
+            game.pack(fill="x", pady=(0, 18))
+            row = self.toggle_row(game.body, "game_speed_enabled", "Set the game's camera speed",
+                                  "Off: the game's own value is left as it is.")
+            self.game_speed_row = self.slider_row(game.body, "game_camera_speed", "Camera rotation sensitivity",
+                                                  "Game default 1.0.")
+            self.vars["game_speed_enabled"].trace_add("write", lambda *_: self.update_enabled())
+            del row
+
+            keys = self.card(grid, "Keyboard", "Your own presses of the game's keys (I/J/K/L/X/Z/F/M).")
+            keys.grid(row=1, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
+            self.segment_row(keys.body, "block_real_keys", "Block real game keys", [
+                ("off", "Off", "Your real key presses reach the game as usual."),
+                ("mouselook", "In mouse look", "Blocked only while mouse look is on, so chat still works "
+                                               "with it off."),
+                ("always", "Always", "Blocked whenever the game has focus. The helper's own presses still work."),
+            ])
+            self.cli_label = ttk.Label(grid, text="", style="BgMuted.TLabel", wraplength=1000, justify="left")
+            self.cli_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
+            grid.bind("<Configure>", lambda e: self.cli_label.configure(wraplength=max(400, e.width - 10)), add="+")
+
+        def build_keys(self):
+            tab = ScrollFrame(self.notebook)
+            self.notebook.add(tab, text="  Key remapping  ")
+            inner = tab.inner
+            top = ttk.Frame(inner, style="Bg.TFrame")
+            top.pack(fill="x", pady=(0, 10))
+            ttk.Label(top, text="Choose which keys and mouse buttons trigger each action. "
+                                "Click + to add one (press it, or pick it from a list), × to remove one.",
+                      style="BgMuted.TLabel").pack(side="left")
+            ttk.Button(top, text="Reset all to defaults", command=self.reset_all_bindings).pack(side="right")
+            self.binding_rows: dict[str, ttk.Frame] = {}
+            for action, info in rf.ACTIONS.items():
+                if action == "l1":
+                    ttk.Label(inner, text="Shoulder and stick buttons", style="BgBold.TLabel").pack(
+                        anchor="w", pady=(14, 0))
+                    ttk.Label(inner, text="Unbound until you add something; the game's own Q, E, 1, 2, C and V "
+                                          "keys always work. No keyboard key was found for Start or Select.",
+                              style="BgMuted.TLabel", wraplength=1000, justify="left").pack(anchor="w", pady=(0, 4))
+                card = ttk.Frame(inner, style="Card.TFrame", padding=(18, 12))
+                card.pack(fill="x", pady=5)
+                card.columnconfigure(0, minsize=340)
+                card.columnconfigure(1, weight=1)
+                label_box = ttk.Frame(card, style="Card.TFrame")
+                label_box.grid(row=0, column=0, sticky="nw")
+                pretty = {"capture": "Mouse look", "scroll_mode": "Scroll zoom"}.get(action, action.title())
+                ttk.Label(label_box, text=pretty, style="CardBold.TLabel").pack(anchor="w")
+                extra = " · keys only" if info.keyboard_only else (f" · game key {info.output.upper()}"
+                                                                    if info.output else "")
+                ttk.Label(label_box, text=info.description + extra, style="Muted.TLabel", wraplength=320,
+                          justify="left").pack(anchor="w")
+                chips = ttk.Frame(card, style="Card.TFrame")
+                chips.grid(row=0, column=1, sticky="w", padx=(12, 0))
+                ttk.Button(card, text="Reset", style="Small.TButton",
+                           command=lambda a=action: self.reset_binding(a)).grid(row=0, column=2, padx=(8, 0))
+                self.binding_rows[action] = chips
+            reserved = ", ".join(self.pretty_input(n) for n in rf.INPUTS if n in rf.RESERVED_KEYS)
+            ttk.Label(inner, text=f"Used by the game, so never available: {reserved}, Escape, Print Screen, "
+                                  "Shift and Ctrl. Mouse buttons are read only while mouse look is on, so the "
+                                  "two toggles need keyboard keys.", style="BgMuted.TLabel", wraplength=1000,
+                      justify="left").pack(anchor="w", pady=(12, 0))
+
+        def build_game(self):
+            tab = ScrollFrame(self.notebook)
+            self.notebook.add(tab, text="  Game & runner  ")
+            inner = tab.inner
+            run = self.card(inner, "Runner", "Wine or Proton build that starts the game.")
+            run.pack(fill="x", pady=(0, 18))
+            line = ttk.Frame(run.body, style="Card.TFrame")
+            line.pack(fill="x")
+            self.vars["runner_label"] = tk.StringVar()
+            self.runner_box = ttk.Combobox(line, textvariable=self.vars["runner_label"], state="readonly")
+            self.runner_box.pack(side="left", fill="x", expand=True)
+            self.runner_box.bind("<<ComboboxSelected>>", lambda _e: self.changed())
+            ttk.Button(line, text="Detect again", style="Small.TButton",
+                       command=self.detect_runners).pack(side="left", padx=(8, 0))
+            ttk.Button(line, text="Choose file…", style="Small.TButton",
+                       command=self.choose_runner_file).pack(side="left", padx=(6, 0))
+            ttk.Label(run.body, text="Automatic picks the best match for the prefix (Proton-GE first). "
+                                     "Same as --runner on the command line.", style="Muted.TLabel").pack(
+                anchor="w", pady=(4, 0))
+
+            where = self.card(inner, "Game folders")
+            where.pack(fill="x", pady=(0, 18))
+            prefix_row = self.path_row(where.body, "wine_prefix", "Wine or Proton prefix",
+                                       "The prefix the game is installed in.", "detected automatically")
+            ttk.Button(prefix_row, text="Find prefixes", style="Small.TButton",
+                       command=self.detect_prefixes).pack(anchor="w", pady=(4, 0))
+            self.path_row(where.body, "install_dir", "Game folder",
+                          f"The folder with {rf.LAUNCHER_EXE}.", f"<prefix>/{rf.GAME_SUBDIR}")
+            self.path_row(where.body, "steam_path", "Steam folder",
+                          "Only needed when Steam is somewhere unusual.", "detected automatically")
+
+            misc = self.card(inner, "Helper")
+            misc.pack(fill="x", pady=(0, 18))
+            self.segment_row(misc.body, "backend", "Input backend", [
+                ("auto", "Automatic", "X11 on X11 sessions and the Steam Deck; the Wayland worker on desktop "
+                                      "Wayland sessions when it is installed."),
+                ("x11", "X11", "XTEST through X11 or XWayland. No root needed."),
+                ("evdev", "Wayland worker", "The installed input worker (desktop Wayland; needs "
+                                            "wayland-worker.sh installed with sudo)."),
+            ])
+            row = ttk.Frame(misc.body, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            self.vars.setdefault("title", tk.StringVar())
+            ttk.Label(row, text="Game window title", style="CardBold.TLabel").pack(anchor="w")
+            ttk.Entry(row, textvariable=self.vars["title"]).pack(fill="x", pady=(3, 0))
+            ttk.Label(row, text="Only if the helper can't find the game window. Empty: detected automatically.",
+                      style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+            self.vars["title"].trace_add("write", lambda *_: self.changed())
+            self.toggle_row(misc.body, "logs", "Keep logs",
+                            f"Save each run's output in {rf.WRAPPER_LOG.parent}, also when started from a terminal. "
+                            f"The newest {rf.LOGS_KEPT} are kept ({rf.WRAPPER_LOG.name}, .1, .2). Off: --no-logs.")
+
+            look = self.card(inner, "This window")
+            look.pack(fill="x", pady=(0, 18))
+            row = ttk.Frame(look.body, style="Card.TFrame")
+            row.pack(fill="x", pady=7)
+            top = ttk.Frame(row, style="Card.TFrame")
+            top.pack(fill="x")
+            ttk.Label(top, text="Theme", style="CardBold.TLabel").pack(side="left")
+            seg = tk.Frame(top, bg=c["line"], padx=1, pady=1)
+            seg.pack(side="right")
+            for value, label in (("system", "Follow desktop"), ("light", "Light"), ("dark", "Dark")):
+                ttk.Radiobutton(seg, text=label, value=value, variable=self.theme, style="Seg.TRadiobutton",
+                                command=self.apply_theme).pack(side="left", padx=(0, 1))
+            ttk.Label(row, text="Follow desktop uses your desktop's light or dark setting (GNOME, KDE Plasma, "
+                                "COSMIC, Xfce and others). Saved right away; also --theme when starting the window.",
+                      style="Muted.TLabel", wraplength=900, justify="left").pack(anchor="w", pady=(4, 0))
+
+        def build_checks(self):
+            tab = ttk.Frame(self.notebook, style="Bg.TFrame", padding=(16, 12, 16, 10))
+            self.notebook.add(tab, text="  Checks  ")
+            tab.columnconfigure(0, weight=1)
+            tab.rowconfigure(1, weight=1)
+            head = ttk.Frame(tab, style="Bg.TFrame")
+            head.grid(row=0, column=0, sticky="ew")
+            ttk.Label(head, text="Files and system", font=self.f_head, foreground=c["accent"]).pack(side="left")
+            ttk.Label(head, text="  what the game, shortcuts, the X11 helper and the Wayland worker need",
+                      style="BgMuted.TLabel").pack(side="left")
+            ttk.Button(head, text="Check now", style="Accent.TButton", command=self.check_files).pack(side="right")
+            self.summary = ttk.Label(head, text="", style="BgMuted.TLabel")
+            self.summary.pack(side="right", padx=12)
+            tree_box = ttk.Frame(tab, style="Card.TFrame")
+            tree_box.grid(row=1, column=0, sticky="nsew", pady=(8, 6))
+            self.tree = ttk.Treeview(tree_box, columns=("status", "detail"), show="tree headings",
+                                     selectmode="browse")
+            self.tree.heading("#0", text="Item", anchor="w")
+            self.tree.column("#0", width=290, stretch=False, anchor="w")
+            for col, text, width, stretch in (("status", "", 80, False), ("detail", "Details", 600, True)):
+                self.tree.heading(col, text=text, anchor="w")
+                self.tree.column(col, width=width, stretch=stretch, anchor="w")
+            for status, color in (("ok", c["ok"]), ("warn", c["warn"]), ("error", c["error"]),
+                                  ("info", c["muted"]), ("missing", c["info"]), ("group", c["accent"])):
+                self.tree.tag_configure(status, foreground=color)
+            self.tree.tag_configure("group", font=self.f_bold)
+            bar = ttk.Scrollbar(tree_box, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=bar.set)
+            self.tree.pack(side="left", fill="both", expand=True)
+            bar.pack(side="right", fill="y")
+            self.tree.bind("<Double-1>", self.copy_tree_row)
+            self.tree.bind("<<TreeviewSelect>>", self.show_tree_row)
+            self.detail = ttk.Label(tab, text="Select a row to read all of it; double-click copies it. MISS: "
+                                              "needed only by the input backend this session doesn't use.",
+                                    style="BgMuted.TLabel", wraplength=1000, justify="left")
+            self.detail.grid(row=2, column=0, sticky="ew")
+            tab.bind("<Configure>", lambda e: self.detail.configure(wraplength=max(300, e.width - 40)), add="+")
+
+        def build_tools(self):
+            tab = ScrollFrame(self.notebook)
+            self.notebook.add(tab, text="  Shortcuts & tools  ")
+            inner = tab.inner
+            inner.columnconfigure(0, weight=3, uniform="t")
+            inner.columnconfigure(1, weight=2, uniform="t")
+            self.tool_buttons: list[ttk.Button] = []
+
+            short = self.card(inner, "Shortcuts", "Pick what a shortcut opens and where it goes; one at a time. "
+                                                  "Same as --create-shortcut / --remove-shortcut.")
+            short.grid(row=0, column=0, sticky="nsew", padx=(0, 9))
+            self.shortcut_rows: dict[str, tuple[ttk.Label, ttk.Button, ttk.Button]] = {}
+            for kind, label in rf.SHORTCUT_KINDS.items():
+                ttk.Label(short.body, text=("🎮  " if kind == "game" else "⚙  ") + label,
+                          style="CardBold.TLabel").pack(anchor="w", pady=(8, 2))
+                for target, (k, where) in rf.SHORTCUT_TARGETS.items():
+                    if k != kind:
+                        continue
+                    row = ttk.Frame(short.body, style="Card.TFrame")
+                    row.pack(fill="x", pady=2, padx=(18, 0))
+                    state = ttk.Label(row, text="", style="Muted.TLabel", width=12)
+                    state.pack(side="left")
+                    ttk.Label(row, text=where, style="Card.TLabel").pack(side="left")
+                    remove = ttk.Button(row, text="Remove", style="Small.TButton",
+                                        command=lambda t=target: self.run_cli(["--remove-shortcut", t],
+                                                                              on_done=lambda _s: self.refresh_shortcuts()))
+                    remove.pack(side="right", padx=(6, 0))
+                    create = ttk.Button(row, text="Create", style="Small.TButton",
+                                        command=lambda t=target: self.create_shortcut(t))
+                    create.pack(side="right")
+                    self.shortcut_rows[target] = (state, create, remove)
+            ttk.Label(short.body, text="Game shortcuts start the companion with your saved settings. The Steam "
+                                       "shortcut is a non-Steam game, which also works in Steam Deck Gaming Mode; "
+                                       "close Steam before adding or removing it.", style="Muted.TLabel",
+                      wraplength=520, justify="left").pack(anchor="w", pady=(10, 0))
+
+            tools = self.card(inner, "Tools", "Each runs its command-line option; see Output.")
+            tools.grid(row=0, column=1, sticky="nsew", padx=(9, 0))
+            grid = tools.body
+            grid.columnconfigure(0, weight=1, uniform="tools")
+            items = [
+                ("Check installation", self.check_installation, "TButton"),
+                ("Show saved settings", lambda: self.run_cli(["--show-defaults"]), "TButton"),
+                ("Install python-xlib (no root)", lambda: self.run_cli(["--install-xlib"]), "TButton"),
+                ("Reinstall Wayland worker", self.reinstall_worker, "TButton"),
+                ("Open last log", self.open_log, "TButton"),
+                ("Open settings folder", lambda: self.open_path(rf.CONFIG_DIR), "TButton"),
+                ("Forget saved settings", self.clear_defaults, "Danger.TButton"),
+                ("Full cleanup…", self.cleanup, "Danger.TButton"),
+            ]
+            for row, (text, command, style) in enumerate(items):
+                button = ttk.Button(grid, text=text, command=command, style=style)
+                button.grid(row=row, column=0, sticky="ew", pady=3)
+                self.tool_buttons.append(button)
+            self.refresh_shortcuts()
+
+        def refresh_shortcuts(self):
+            steam = self.vars["steam_path"].get().strip() if "steam_path" in self.vars else ""
+            with self.capture_messages():
+                for target, (state, create, remove) in self.shortcut_rows.items():
+                    exists = rf.shortcut_exists(target, Path(steam).expanduser() if steam else None)
+                    state.configure(text="✔ created" if exists else "not created",
+                                    foreground=c["ok"] if exists else c["muted"])
+                    create.configure(text="Update" if exists else "Create")
+                    remove.state(["!disabled"] if exists else ["disabled"])
+
+        def create_shortcut(self, target: str):
+            if target.startswith("game-") and self.dirty:
+                answer = messagebox.askyesnocancel("Shortcut", "Save your changes first, so the shortcut uses "
+                                                   "them?", parent=self.root)
+                if answer is None or (answer and not self.save()):
+                    return
+            self.run_cli(["--create-shortcut", target], on_done=lambda _s: self.refresh_shortcuts())
+
+        def apply_theme(self):
+            """Restyle the whole window for the chosen theme, keeping unsaved edits."""
+            rf.update_saved_settings({"gui_theme": None if self.theme.get() == "system" else self.theme.get()})
+            values, tab, output = self.collect(), self.notebook.index("current"), self.output_shown
+            log_text = self.console.get("1.0", "end-1c")
+            c.clear()
+            c.update(palette_for(self.theme.get()))
+            for child in self.root.winfo_children():
+                child.destroy()
+            self.vars, self.sliders = {}, {}
+            self.root.configure(bg=c["bg"])
+            self.setup_style()
+            self.build()
+            self.apply(values)
+            self.changed()
+            self.notebook.select(tab)
+            self.console.insert("end", log_text + ("\n" if log_text else ""))
+            if output:
+                self.toggle_output(True)
+
+        # Values
+        def collect(self) -> dict:
+            v = self.vars
+            label = v["runner_label"].get()
+            return {
+                "sensitivity": v["sensitivity"].get(), "scroll_step": v["scroll_step"].get(),
+                "invert_y": v["invert_y"].get(), "scroll_zoom": v["scroll_zoom"].get(),
+                "camera_keys": v["camera_keys"].get(), "camera_feel": v["camera_feel"].get(),
+                "block_real_keys": v["block_real_keys"].get(), "backend": v["backend"].get(),
+                "title": v["title"].get(), "game_speed_enabled": v["game_speed_enabled"].get(),
+                "game_camera_speed": v["game_camera_speed"].get(),
+                "runner": self.runner_values.get(label, "auto"),
+                "wine_prefix": v["wine_prefix"].get(), "install_dir": v["install_dir"].get(),
+                "steam_path": v["steam_path"].get(), "bindings": dict(self.bindings),
+                "logs": v["logs"].get(),
+            }
+
+        def values_or_none(self) -> dict | None:
+            values = self.collect()
+            try:
+                config_changes(rf, values)
+            except ValidationError:
+                return None
+            return values
+
+        def apply(self, values: dict):
+            self.loading = True
+            for key in ("sensitivity", "scroll_step", "game_camera_speed"):
+                self.vars[key].set(f"{float(values[key]):.2f}")
+            for key in ("invert_y", "scroll_zoom", "game_speed_enabled", "logs", "camera_keys", "camera_feel",
+                        "block_real_keys", "backend", "title", "wine_prefix", "install_dir", "steam_path"):
+                self.vars[key].set(values[key])
+            self.bindings = {k: tuple(v) for k, v in values["bindings"].items()}
+            self.fill_runners(values["runner"])
+            self.loading = False
+            self.draw_bindings()
+            self.update_enabled()
+
+        def reload(self, initial: bool = False):
+            with self.capture_messages():
+                self.saved_values = values_from_config(rf, rf.load_saved_config())
+                if initial or not self.runners:
+                    steam = self.saved_values["steam_path"] or None
+                    self.runners = rf.discover_runners(Path(steam) if steam else None)
+            self.apply(self.saved_values)
+            self.changed()
+
+        def fill_runners(self, current: str):
+            self.runner_values = {"Automatic (best match)": "auto", "Wine (best found)": "wine",
+                                  "Proton (best found)": "proton"}
+            for r in self.runners:
+                self.runner_values[f"{r.name}  [{r.kind}]  {r.executable}"] = str(r.executable)
+            labels = {value: label for label, value in self.runner_values.items()}
+            match = labels.get(current)
+            if match is None:
+                for r in self.runners:
+                    if current in (str(r.executable), str(r.executable.parent)):
+                        match = labels[str(r.executable)]
+            if match is None:
+                match = f"Saved: {current}" + ("" if Path(current).exists() else "  (missing)")
+                self.runner_values[match] = current
+            self.runner_box.configure(values=list(self.runner_values))
+            self.vars["runner_label"].set(match)
+
+        def update_enabled(self):
+            on = bool(self.vars["game_speed_enabled"].get())
+            for widget in self.game_speed_row.controls:
+                widget.state(["!disabled"] if on else ["disabled"])
+
+        def changed(self):
+            if self.loading or not hasattr(self, "saved_values"):
+                return
+            values = self.collect()
+            dirty = comparable(values) != comparable(self.saved_values)
+            try:
+                config_changes(rf, values)
+                problem = ""
+            except ValidationError as exc:
+                problem = str(exc)
+            if problem:
+                self.status.configure(text="⚠ " + problem, style="Dirty.TLabel")
+            elif dirty:
+                self.status.configure(text="● Unsaved changes", style="Dirty.TLabel")
+            else:
+                self.status.configure(text="✓ Saved", style="Saved.TLabel")
+            self.save_button.state(["!disabled"] if dirty and not problem else ["disabled"])
+            if not problem:
+                cmds = equivalent_commands(rf, values)
+                self.cli_label.configure(text="Same from the command line:\n  " + "\n  ".join(cmds))
+
+        @property
+        def dirty(self) -> bool:
+            return comparable(self.collect()) != comparable(self.saved_values)
+
+        def save(self) -> bool:
+            try:
+                with self.capture_messages():
+                    changes = save_values(rf, self.collect())
+            except ValidationError as exc:
+                messagebox.showerror("Can't save", str(exc), parent=self.root)
+                return False
+            self.log(f"Saved {len(changes)} settings and the key bindings to {rf.CONFIG_PATH}.", "note")
+            self.reload()
+            return True
+
+        def revert(self):
+            self.reload()
+            self.log("Reverted to the saved settings.", "note")
+
+        # Key bindings
+        def draw_bindings(self):
+            for action, frame in self.binding_rows.items():
+                for child in frame.winfo_children():
+                    child.destroy()
+                names = self.bindings[action]
+                for name in names:
+                    chip = tk.Frame(frame, bg=c["chip"], padx=2, pady=2)
+                    chip.pack(side="left", padx=(0, 6), pady=2)
+                    tk.Label(chip, text=self.pretty_input(name), bg=c["chip"], fg=c["text"], font=self.f_bold,
+                             padx=8, pady=3).pack(side="left")
+                    remove = tk.Label(chip, text="×", bg=c["chip"], fg=c["muted"], font=self.f_head, padx=6,
+                                      cursor="hand2")
+                    remove.pack(side="left")
+                    remove.bind("<Button-1>", lambda _e, a=action, n=name: self.remove_input(a, n))
+                    remove.bind("<Enter>", lambda _e, w=remove: w.configure(fg=c["error"]))
+                    remove.bind("<Leave>", lambda _e, w=remove: w.configure(fg=c["muted"]))
+                if not names:
+                    ttk.Label(frame, text="not bound", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+                ttk.Button(frame, text="+ Add", style="Small.TButton",
+                           command=lambda a=action: self.capture_input(a)).pack(side="left")
+                if tuple(names) != rf.DEFAULT_BINDINGS[action]:
+                    ttk.Label(frame, text=f"default: {rf.format_inputs(rf.DEFAULT_BINDINGS[action])}",
+                              style="Muted.TLabel").pack(side="left", padx=10)
+
+        @staticmethod
+        def pretty_input(name: str) -> str:
+            special = {"mouse_left": "🖱 Left", "mouse_right": "🖱 Right", "mouse_middle": "🖱 Middle",
+                       "mouse_back": "🖱 Back", "mouse_forward": "🖱 Forward", "pageup": "Page Up",
+                       "pagedown": "Page Down", "alt_l": "Left Alt", "alt_r": "Right Alt", "capslock": "Caps Lock", "up": "Up"}
+            if name in special:
+                return special[name]
+            if name.startswith("kp") and name[2:].isdigit():
+                return f"Keypad {name[2:]}"
+            return name.upper() if len(name) <= 3 else name.title()
+
+        def set_binding(self, action: str, names: tuple[str, ...]) -> bool:
+            trial = dict(self.bindings)
+            try:
+                trial[action] = rf.parse_binding_inputs(action, list(names) or ["none"])
+                rf.check_binding_conflicts(trial)
+            except rf.BindingError as exc:
+                messagebox.showerror("Key bindings", str(exc)[0].upper() + str(exc)[1:] + ".", parent=self.root)
+                return False
+            self.bindings = trial
+            self.draw_bindings()
+            self.changed()
+            return True
+
+        def remove_input(self, action: str, name: str):
+            self.set_binding(action, tuple(n for n in self.bindings[action] if n != name))
+
+        def add_input(self, action: str, name: str) -> bool:
+            if name in self.bindings[action]:
+                return True
+            owner = next((a for a, names in self.bindings.items() if name in names), None)
+            if owner is not None:
+                if not messagebox.askyesno("Key bindings", f"{self.pretty_input(name)} is used by {owner}. "
+                                           f"Move it to {action}?", parent=self.root):
+                    return False
+                remaining = tuple(n for n in self.bindings[owner] if n != name)
+                if not remaining and rf.ACTIONS[owner].keyboard_only:
+                    messagebox.showerror("Key bindings", f"{owner} needs at least one key; give it another "
+                                         "key first.", parent=self.root)
+                    return False
+                trial = dict(self.bindings)
+                trial[owner] = remaining
+                trial[action] = trial[action] + (name,)
+                try:
+                    rf.parse_binding_inputs(action, list(trial[action]))
+                    rf.check_binding_conflicts(trial)
+                except rf.BindingError as exc:
+                    messagebox.showerror("Key bindings", str(exc), parent=self.root)
+                    return False
+                self.bindings = trial
+                self.draw_bindings()
+                self.changed()
+                return True
+            return self.set_binding(action, self.bindings[action] + (name,))
+
+        def capture_input(self, action: str):
+            info = rf.ACTIONS[action]
+            win = tk.Toplevel(self.root, bg=c["card_solid"], padx=22, pady=18)
+            win.title(f"Add an input for {action}")
+            win.transient(self.root)
+            win.resizable(False, False)
+            ttk.Label(win, text=f"Add an input for {action}", style="CardHead.TLabel").pack(anchor="w")
+            what = "Press a key" if info.keyboard_only else "Press a key, or click a mouse button in the box"
+            ttk.Label(win, text=what + ". Escape cancels.", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+            pad = tk.Label(win, text="⌨  waiting for a key…" if info.keyboard_only else
+                           "⌨ 🖱  press a key or click here", bg=c["field"], fg=c["accent"], font=self.f_head,
+                           width=34, height=4, relief="flat", cursor="crosshair")
+            pad.pack(fill="x")
+            message = ttk.Label(win, text="", style="Error.TLabel", wraplength=420)
+            message.pack(anchor="w", pady=(8, 4))
+            ttk.Label(win, text="Or pick one (for a Steam Deck without a keyboard):", style="Muted.TLabel").pack(
+                anchor="w", pady=(6, 2))
+            choices = [n for n in rf.INPUTS if n not in rf.RESERVED_KEYS
+                       and not (info.keyboard_only and rf.is_mouse_input(n))]
+            pick = tk.StringVar()
+            line = ttk.Frame(win, style="Card.TFrame")
+            line.pack(fill="x")
+            box = ttk.Combobox(line, values=[f"{self.pretty_input(n)}  ({n})" for n in choices],
+                               textvariable=pick, state="readonly", height=14)
+            box.pack(side="left", fill="x", expand=True)
+            _keys, buttons = tk_input_names(rf)
+
+            def done(name: str):
+                if self.add_input(action, name):
+                    win.destroy()
+
+            def on_key(event):
+                if event.keysym == "Escape":
+                    win.destroy()
+                    return "break"
+                if event.widget is box:
+                    return None
+                name, why = input_for_key(rf, event.keysym)
+                if name is None:
+                    message.configure(text=why)
+                else:
+                    done(name)
+                return "break"
+
+            def on_click(event):
+                name = buttons.get(event.num)
+                if name is None:
+                    message.configure(text="That button isn't one the helper can read.")
+                elif info.keyboard_only:
+                    message.configure(text=f"{action} must be a keyboard key: mouse buttons are only read "
+                                           "while mouse look is on.")
+                else:
+                    done(name)
+
+            def on_pick():
+                if pick.get():
+                    done(choices[box.current()])
+            add_button = ttk.Button(line, text="Add", style="Accent.TButton", command=on_pick)
+            add_button.pack(side="left", padx=(8, 0))
+            win.pick_box, win.pick_add, win.pad = box, add_button, pad
+            ttk.Button(win, text="Cancel", command=win.destroy).pack(anchor="e", pady=(14, 0))
+            win.bind("<KeyPress>", on_key)
+            for seq in ("<ButtonPress-1>", "<ButtonPress-2>", "<ButtonPress-3>", "<ButtonPress-8>",
+                        "<ButtonPress-9>"):
+                with contextlib.suppress(tk.TclError):
+                    pad.bind(seq, on_click)
+            win.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_reqheight()) // 3
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            win.focus_force()
+            with contextlib.suppress(tk.TclError):
+                win.grab_set()
+            self.capture_window = win
+
+        def reset_binding(self, action: str):
+            if not self.set_binding(action, rf.DEFAULT_BINDINGS[action]):
+                messagebox.showinfo("Key bindings", "Reset all to defaults instead, or move the conflicting "
+                                    "input first.", parent=self.root)
+
+        def reset_all_bindings(self):
+            self.bindings = dict(rf.DEFAULT_BINDINGS)
+            self.draw_bindings()
+            self.changed()
+
+        # Runner and prefix detection
+        def detect_runners(self):
+            current = self.runner_values.get(self.vars["runner_label"].get(), "auto")
+            steam = self.vars["steam_path"].get().strip()
+            with self.capture_messages():
+                self.runners = rf.discover_runners(Path(steam).expanduser() if steam else None)
+            self.fill_runners(current)
+            self.log(f"Found {len(self.runners)} runner(s) (same as --list-runners).", "note")
+            for r in self.runners:
+                self.log(f"  {r.name} [{r.kind}]: {r.executable}")
+
+        def choose_runner_file(self):
+            chosen = filedialog.askopenfilename(parent=self.root, title="Choose wine or a Proton 'proton' script",
+                                                initialdir=str(Path.home()))
+            if not chosen:
+                return
+            try:
+                runner = rf.runner_from_path(Path(chosen), None)
+            except rf.ToolError as exc:
+                messagebox.showerror("Runner", str(exc), parent=self.root)
+                return
+            if not any(r.executable == runner.executable for r in self.runners):
+                self.runners.append(runner)
+            self.fill_runners(str(runner.executable))
+            self.changed()
+
+        def detect_prefixes(self):
+            steam = self.vars["steam_path"].get().strip()
+            with self.capture_messages():
+                found = rf.discover_prefixes(Path(steam).expanduser() if steam else None)
+            if not found:
+                messagebox.showinfo("Prefixes", "No Wine or Proton prefixes were found. Choose one with "
+                                    "Browse, or run the launcher once.", parent=self.root)
+                return
+            win = tk.Toplevel(self.root, bg=c["card_solid"], padx=20, pady=16)
+            win.title("Choose a prefix")
+            win.transient(self.root)
+            ttk.Label(win, text="Prefixes found (game installed first)", style="CardHead.TLabel").pack(anchor="w")
+            lb = tk.Listbox(win, bg=c["field"], fg=c["text"], selectbackground=c["accent_dark"], width=80,
+                            height=min(10, len(found)), relief="flat", highlightthickness=0,
+                            font=tkfont.nametofont("TkDefaultFont"))
+            for cand in found:
+                lb.insert("end", cand.label())
+            lb.pack(fill="both", expand=True, pady=10)
+            lb.selection_set(0)
+
+            def use():
+                if lb.curselection():
+                    self.vars["wine_prefix"].set(str(found[lb.curselection()[0]].path))
+                win.destroy()
+            lb.bind("<Double-1>", lambda _e: use())
+            ttk.Button(win, text="Use this prefix", style="Accent.TButton", command=use).pack(side="right")
+            ttk.Button(win, text="Cancel", command=win.destroy).pack(side="right", padx=8)
+
+        # File checker
+        def check_files(self):
+            values = self.values_or_none()
+            if values is None:
+                messagebox.showerror("Check files", "Fix the highlighted setting first.", parent=self.root)
+                return
+            args = rf.build_parser().parse_args(["--check-files"] + cli_args_for(values))
+            with self.capture_messages():
+                try:
+                    _settings, runner, prefix, install = rf.resolve_paths_quietly(args)
+                    checks = rf.file_report(prefix, install, runner, _settings.steam_path, _settings.backend)
+                except rf.ToolError as exc:
+                    self.log(f"error: {exc}", "err")
+                    return
+            self.tree.delete(*self.tree.get_children())
+            icons = {"ok": "✔ OK", "warn": "▲ Warn", "error": "✖ Fail", "info": "• —", "missing": "○ Miss"}
+            first = None
+            for group in rf.CHECK_GROUPS:
+                members = [ch for ch in checks if ch.group == group]
+                bad = sum(ch.status in ("error", "warn") for ch in members)
+                missing = sum(ch.status == "missing" for ch in members)
+                note = (f"{bad} to fix" if bad else "all good") + (f", {missing} not needed here" if missing else "")
+                parent = self.tree.insert("", "end", text=group, values=("", note), open=True, tags=("group",))
+                for check in members:
+                    iid = self.tree.insert(parent, "end", text=check.item,
+                                           values=(icons[check.status], check.detail), tags=(check.status,))
+                    if first is None and check.status in ("error", "warn"):
+                        first = iid
+            errors = sum(ch.status == "error" for ch in checks)
+            warnings = sum(ch.status == "warn" for ch in checks)
+            self.summary.configure(text=f"{errors} problem(s), {warnings} warning(s)" +
+                                   ("  ·  unsaved settings included" if self.dirty else ""))
+            self.log(f"$ python3 {COMPANION_NAME} --check-files  (checked {len(checks)} items)", "cmd")
+            if first:
+                self.tree.selection_set(first)
+                self.tree.see(first)
+            self.last_checks = checks
+
+        def check_installation(self):
+            values = self.values_or_none()
+            extra = cli_args_for(values) if values else []
+            self.run_cli(["--check-only", "--non-interactive"] + extra)
+
+        def tree_row_text(self) -> str | None:
+            selected = self.tree.selection()
+            if not selected:
+                return None
+            item = self.tree.item(selected[0])
+            return f"{item['text']}: {item['values'][1] if len(item['values']) > 1 else ''}"
+
+        def show_tree_row(self, _event=None):
+            text = self.tree_row_text()
+            if text:
+                self.detail.configure(text=text)
+
+        def copy_tree_row(self, _event=None):
+            text = self.tree_row_text()
+            if text:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text)
+                self.log("Copied to the clipboard.", "note")
+
+        # Running the command line
+        def log(self, text: str, tag: str | None = None):
+            self.console.insert("end", text + "\n", (tag,) if tag else ())
+            self.console.see("end")
+
+        @contextlib.contextmanager
+        def capture_messages(self):
+            """Show the companion's printed notes and warnings in the output pane."""
+            buffer = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                    yield
+            finally:
+                text = buffer.getvalue().strip()
+                if text:
+                    self.log(text, "note")
+
+        def companion_cmd(self, args: list[str]) -> list[str]:
+            return [sys.executable, str(companion)] + args
+
+        def run_cli(self, args: list[str], on_done=None):
+            if self.proc is not None and self.proc.poll() is None:
+                messagebox.showinfo("Busy", "Another command is still running. Wait for it or press Stop.",
+                                    parent=self.root)
+                return
+            self.toggle_output(True)
+            self.log(f"$ python3 {COMPANION_NAME} {shlex.join(args)}", "cmd")
+            env = dict(os.environ, PYTHONUNBUFFERED="1")
+            try:
+                self.proc = subprocess.Popen(self.companion_cmd(args), stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                             errors="replace", env=env, cwd=str(companion.parent))
+            except OSError as exc:
+                self.log(f"could not start: {exc}", "err")
+                return
+            self.stop_button.state(["!disabled"])
+            proc = self.proc
+
+            def reader():
+                for line in proc.stdout:
+                    self.output.put((line.rstrip("\n"), None))
+                proc.wait()
+                self.output.put((None, (proc.returncode, on_done)))
+            threading.Thread(target=reader, daemon=True).start()
+
+        def pump_output(self):
+            try:
+                while True:
+                    line, done = self.output.get_nowait()
+                    if line is not None:
+                        self.log(line, "err" if line.startswith(("error:", "Warning:", "  ERROR")) else None)
+                    else:
+                        status, callback = done
+                        self.log(f"(finished, exit status {status})", "note" if status == 0 else "err")
+                        self.stop_button.state(["disabled"])
+                        self.reload_quietly()
+                        if callback:
+                            callback(status)
+            except queue.Empty:
+                pass
+            if self.tail is not None:
+                path, pos, following, old = self.tail
+                with contextlib.suppress(OSError):
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        current = os.fstat(handle.fileno()).st_ino
+                        if following is None and current == old:
+                            raise OSError("still the previous run's log")
+                        if current != following:  # a new log was started: follow that one
+                            following, pos = current, 0
+                        handle.seek(pos)
+                        chunk = handle.read()
+                        if chunk:
+                            self.console.insert("end", chunk)
+                            self.console.see("end")
+                        self.tail = (path, handle.tell(), following, old)
+            self.root.after(80, self.pump_output)
+
+        def reload_quietly(self):
+            """After a command, show what it changed in config.json, keeping unsaved edits."""
+            if not self.dirty:
+                self.reload()
+
+        def stop(self):
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.terminate()
+                self.log("Stopping…", "note")
+
+        def run_in_terminal(self, args: list[str], title: str) -> bool:
+            terminal = find_terminal()
+            if terminal is None:
+                return False
+            cmd = in_terminal(terminal, self.companion_cmd(args))
+            self.log(f"$ python3 {COMPANION_NAME} {shlex.join(args)}   (in a terminal: {terminal[0]})", "cmd")
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, cwd=str(companion.parent))
+            except OSError as exc:
+                self.log(f"could not open {terminal[0]}: {exc}", "err")
+                return False
+            self.log(f"{title}: started in a terminal window.", "note")
+            return True
+
+        def launch(self):
+            if self.dirty:
+                answer = messagebox.askyesnocancel("Launch", "Save your changes before launching?",
+                                                   parent=self.root)
+                if answer is None or (answer and not self.save()):
+                    return
+            if self.run_in_terminal([], "The game and the helper"):
+                return
+            # No terminal app: start it detached, writing only its own log, and follow that log here
+            # while this window is open. Closing the window doesn't stop the game.
+            env = dict(os.environ, PYTHONUNBUFFERED="1", **{rf.LOG_ONLY_ENV: "1"})
+            subprocess.Popen(self.companion_cmd(["--non-interactive"]), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                             cwd=str(companion.parent), env=env)
+            self.toggle_output(True)
+            if self.vars["logs"].get():
+                self.log(f"$ python3 {COMPANION_NAME} --non-interactive   (no terminal app found; following "
+                         f"{rf.WRAPPER_LOG})", "cmd")
+                try:
+                    old = rf.WRAPPER_LOG.stat().st_ino  # the previous run's log: wait for the new one
+                except OSError:
+                    old = None
+                self.tail = (rf.WRAPPER_LOG, 0, None, old)
+            else:
+                self.log(f"$ python3 {COMPANION_NAME} --non-interactive   (no terminal app found, and logs are "
+                         "off, so its output isn't shown)", "cmd")
+
+        def reinstall_worker(self):
+            if not self.run_in_terminal(["--reinstall-worker"], "The worker installer"):
+                messagebox.showinfo("Reinstall worker", "This needs sudo, so run it in a terminal:\n\n"
+                                    f"python3 {companion} --reinstall-worker", parent=self.root)
+
+        def clear_defaults(self):
+            if messagebox.askyesno("Forget saved settings", "Forget the saved runner, prefix and control "
+                                   "settings? Key bindings are kept (same as --clear-defaults).",
+                                   icon="warning", parent=self.root):
+                self.run_cli(["--clear-defaults"], on_done=lambda _s: self.reload())
+
+        def cleanup(self):
+            worker = rf.is_wayland_worker_installed()
+            text = ("Remove everything this toolkit created?\n\n"
+                    "• saved settings and key bindings (config.json)\n"
+                    "• menu entries, desktop icon, launcher wrapper and logs\n"
+                    "• the Steam shortcut\n"
+                    "• python-xlib installed with --install-xlib\n"
+                    + ("• the Wayland input worker (asks for your sudo password in a terminal)\n" if worker else "")
+                    + "\nYour Wine/Proton prefix and the game are not touched. Same as --cleanup.")
+            if not messagebox.askyesno("Full cleanup", text, icon="warning", parent=self.root):
+                return
+            if worker and self.run_in_terminal(["--cleanup", "--yes"], "Cleanup"):
+                return
+            self.run_cli(["--cleanup", "--yes"], on_done=lambda _s: self.reload())
+
+        def open_path(self, path: Path):
+            target = path if path.exists() else path.parent
+            opener = shutil.which("xdg-open")
+            if opener is None or not target.exists():
+                messagebox.showinfo("Open", str(path), parent=self.root)
+                return
+            subprocess.Popen([opener, str(target)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+
+        def open_log(self):
+            logs = [p for p in (rf.WRAPPER_LOG, rf.GUI_LOG) if p.is_file()]
+            if not logs:
+                self.log("No log yet: logs are written when the game is started from a shortcut or from here "
+                         "without a terminal.", "note")
+                return
+            newest = max(logs, key=lambda p: p.stat().st_mtime)
+            self.toggle_output(True)
+            self.log(f"--- {newest} ---", "cmd")
+            text = newest.read_text(encoding="utf-8", errors="replace")
+            self.log(text[-20000:].rstrip() or "(empty)")
+
+        def close(self):
+            if self.dirty and not hasattr(self, "_test_mode"):
+                answer = messagebox.askyesnocancel("Quit", "Save your changes before closing?", parent=self.root)
+                if answer is None or (answer and not self.save()):
+                    return
+            self.root.destroy()
+
+    root = tk.Tk(className="refragmented-settings")
+    app = App(root)
+    run_gui.app = app  # for tests
+    if os.environ.get("REFRAGMENTED_GUI_TEST"):
+        app._test_mode = True
+        return app
+    root.mainloop()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Settings window for the ReFragmented companion (refragmented-linux.py). Everything in it "
+                    "also works from the command line; see refragmented-linux.py --help.")
+    parser.add_argument("--companion", type=Path, default=None, metavar="PATH",
+                        help=f"Path to {COMPANION_NAME} (default: next to this file)")
+    parser.add_argument("--theme", choices=THEMES, default=None,
+                        help="Light or dark look; system (the default) follows your desktop's setting")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {GUI_VERSION}")
+    args = parser.parse_args(argv)
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        print(TK_MISSING_HELP, file=sys.stderr)
+        for tool in (["kdialog", "--error"], ["zenity", "--error", "--text"]):
+            if shutil.which(tool[0]):
+                subprocess.run(tool + [TK_MISSING_HELP], check=False)
+                break
+        return 2
+    try:
+        rf = load_companion(args.companion)
+    except (OSError, SyntaxError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    companion = Path(rf.__file__).resolve()
+    try:
+        return run_gui(rf, companion, args.theme)
+    except tkinter.TclError as exc:
+        print(f"error: could not open a window ({exc}). Run it from your desktop session.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
