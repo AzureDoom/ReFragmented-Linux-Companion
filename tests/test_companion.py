@@ -83,8 +83,11 @@ check("scroll: notch matches a quick mouse flick at default settings", abs(rf.sc
 check("scroll: scales with sensitivity", rf.scroll_notch_hold(2.0, 1.5) == rf.scroll_notch_hold(1.0, 1.0) * 3)
 cfgp.write_text(json.dumps({"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.0}))
 check("scroll: saved into existing config", rf.update_saved_setting("scroll_step", 1.25, cfgp)
-      and json.loads(cfgp.read_text()) == {"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.25})
-check("scroll: not saved without config", not rf.update_saved_setting("scroll_step", 2.0, HOME / "missing.json"))
+      and json.loads(cfgp.read_text()) == {"wine_prefix": "/p", "custom_key": 7, "scroll_step": 1.25, "version": 2})
+newcfg = HOME / "new" / "config.json"
+check("scroll: creates config when missing", rf.update_saved_setting("scroll_step", 2.0, newcfg)
+      and json.loads(newcfg.read_text()) == {"version": 2, "scroll_step": 2.0}
+      and oct(newcfg.stat().st_mode & 0o777) == "0o600")
 
 # --- camera taps ---
 t = rf.CameraTapper(); now = 0.0; trace = []
@@ -279,6 +282,28 @@ check("bindings: worker args carry only changed actions",
 check("bindings: default worker args have no --bind", "--bind" not in rf.worker_args(dataclasses.replace(st, bindings=dict(B))))
 check("bindings: every input has an X11 and evdev name", all(isinstance(x, (str, tuple)) and c.startswith(("KEY_", "BTN_"))
       for x, c in rf.INPUTS.values()))
+
+# --- settings given on the command line are remembered at exit ---
+ra = P.parse_args(["--sensitivity", "2.5", "--block-real-keys", "mouselook", "--no-invert-y", "--no-launch", "--check-only"])
+rs = rf.merge_settings(ra, {})
+rem = rf.remembered_settings(ra, rs, None, HOME / ".wine-refragmented")
+check("remember: only options given on the command line", rem == {"sensitivity": 2.5, "block_real_keys": "mouselook", "invert_y": False}, rem)
+rf.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+rf.CONFIG_PATH.write_text(json.dumps({"version": 2, "wine_prefix": "/p", "sensitivity": 1.0, "bindings": {"triangle": ["q"]}}))
+rf.remember_settings(dict(rem))
+after = json.loads(rf.CONFIG_PATH.read_text())
+check("remember: overwrites changed values, keeps the rest", after == {"version": 2, "wine_prefix": "/p", "sensitivity": 2.5,
+      "bindings": {"triangle": ["q"]}, "block_real_keys": "mouselook", "invert_y": False}, after)
+rf.scroll_step_changed_in_game = True
+rf.remember_settings({"scroll_step": 3.0})
+check("remember: in-game scroll speed wins over --scroll-step", "scroll_step" not in json.loads(rf.CONFIG_PATH.read_text()))
+rf.scroll_step_changed_in_game = False
+rr = P.parse_args(["--runner", "proton"])
+runner = rf.Runner("GE-Proton10-3", "proton", steam / "compatibilitytools.d/GE-Proton10-3/proton")
+remr = rf.remembered_settings(rr, rf.merge_settings(rr, {}), runner, HOME / "pp")
+check("remember: runner saved as the resolved build", remr.get("runner_name") == "GE-Proton10-3" and "wine_prefix" not in remr, remr)
+check("remember: nothing given, nothing saved", rf.remembered_settings(P.parse_args([]), rs, None, HOME) == {})
+rf.CONFIG_PATH.unlink()
 
 # --- block real keys ---
 bc = HOME / "block.json"

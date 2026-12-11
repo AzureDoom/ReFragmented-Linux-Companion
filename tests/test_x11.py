@@ -109,6 +109,11 @@ check("block always: helper's own L presses still reach the window", helper_keys
 got.clear(); press("i")
 check("block lifted when the helper exits", got == ["i"])
 
+import json
+cfg_file = Path.home() / ".config/refragmented-linux/config.json"
+saved = json.loads(cfg_file.read_text()) if cfg_file.exists() else {}
+check("settings given on the command line are remembered at exit",
+      saved.get("block_real_keys") == "always" and saved.get("title") == "blocktest" and "sensitivity" not in saved)
 proc = run_helper("mouselook"); time.sleep(2.0)
 got.clear(); press("i"); before = list(got)
 press("F8"); time.sleep(0.5); got.clear(); press("i"); during = list(got)
@@ -116,6 +121,8 @@ press("F8"); time.sleep(0.3); got.clear(); press("i"); after = list(got)
 out = stop(proc)
 check("block mouselook: real I passes before, blocked during, passes after mouse look",
       before == ["i"] and during == [] and after == ["i"])
+check("a rerun overwrites the remembered value",
+      json.loads(cfg_file.read_text()).get("block_real_keys") == "mouselook")
 if fails: print(out, blocked, helper_keys, before, during, after)
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

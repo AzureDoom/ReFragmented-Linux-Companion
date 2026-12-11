@@ -26,7 +26,7 @@ Unit and end-to-end tests for `refragmented-linux.py`. It runs inside a throwawa
 It checks:
 
 - **Command line:** option parsing, invalid values, options that can't be combined.
-- **Saved defaults:** loading and validating `config.json`, flags overriding saved values, file permissions (`0600`), `--clear-defaults` keeping key bindings, `--show-defaults`.
+- **Saved defaults:** loading and validating `config.json`, flags overriding saved values, file permissions (`0600`), `--clear-defaults` keeping key bindings, `--show-defaults`, and remembering typed options at exit (only typed options, overwriting old values, keeping everything else, in-game scroll speed winning).
 - **Scroll speed and camera taps:** Shift/Ctrl+F9 steps and limits, scroll hold times, and the 30 ms tap pattern (tiny nudges, finishing a started press, reversals).
 - **Runners and prefixes:** discovery, Proton-GE version ordering, name and path matching, the saved Proton build winning for `--runner proton`, older config formats.
 - **Worker version:** the version in `wayland-worker.sh` matches the companion's.
@@ -60,7 +60,7 @@ Runs against a real X server. It creates its own windows and sends fake key and 
 It checks:
 
 - **Window detection:** by `WM_CLASS`, by `_NET_WM_PID`, and by `--title`; the launcher window is ignored, and the EWMH active window is used.
-- **Backend:** the X11 helper starts and exits cleanly on Ctrl+C.
+- **Backend:** the X11 helper starts and exits cleanly on Ctrl+C, remembers the options it was given, and a rerun overwrites them.
 - **`--block-real-keys`:** with a test window that records the keys it receives, real `I` and `L` presses are blocked and `Q` gets through, the helper's own camera presses still arrive, `mouselook` blocks only while mouse look is on, and keys work normally again once the helper exits.
 
 ## Testing with the real game
