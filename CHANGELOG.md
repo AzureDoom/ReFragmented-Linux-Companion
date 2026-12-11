@@ -2,6 +2,41 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.17] - checks with fixes, cleanup report, proofreading
+
+Xero confirmed F8 mouse look on COSMIC with 4.16. This patch revamps the tools and proofreads everything. Saved settings carry over, and the worker stays at 4.15, so there's nothing to reinstall.
+
+### Added
+- **A fix for every problem.** `--check-files` now gives each problem a `Fix:` line with the exact command, using your distribution's package names (apt, dnf, pacman or zypper), and ends with a numbered list of the fixes in order. Optional items get a tip instead.
+- **More checks**, in five groups (Settings, Game, Shortcuts and logs, X11 / XWayland, Wayland worker):
+  - a settings file other users can read, and a settings folder that isn't writable;
+  - saved key bindings that are no longer allowed (each with its `--reset-bindings ACTION`), and logs turned off;
+  - a prefix that belongs to another user or isn't writable, and less than 2 GB of free space;
+  - the game's renderer when it can pick DirectX 12, and `ntlm_auth` for Wine;
+  - a game shortcut whose wrapper is missing, and shortcuts that start a script that no longer exists;
+  - a worker script from another release, and Python's Tk missing for the settings window;
+  - the last run's error or traceback, and startup errors from a shortcut launch;
+  - a keyboard layout without one of the game's keys, and whether your desktop publishes the active window;
+  - leftovers from older instructions: your user in the `input` group, an old sudoers rule, old udev rules.
+- **Settings window, Checks tab:** selecting a row shows its fix. **Copy fix** copies the command. **Run fix** runs fixes that need no root, such as `chmod 600`, `--reset-bindings`, `--install-xlib` or recreating a shortcut, then checks again; fixes that need root open in a terminal.
+- **`--cleanup` reports what is left behind** (for example a folder that still holds your own files, a Steam shortcut while Steam was running, or the worker if its uninstall failed), each with the command that removes it.
+
+### Changed
+- Proofread the help, README, changelog and window text. The help now lists every bindable action and the L1-R3 game keys, says when `--save-defaults` saves and that `--check-only` never changes `config.json`, and describes `--title` and `--cleanup` as they work now. The README's checker, Checks tab, cleanup, features and blocking sections are updated.
+- The settings window is version 4.17.
+
+## [Patch 4.16] - regression review of 4.8 to 4.15
+
+A full regression pass over 4.8 to 4.15: the command line, the settings window, X11, Wayland, the Steam Deck paths, logs, shortcuts, bindings, held camera keys and the key probe. All test suites pass and an offline launch with the real launcher works. Saved settings carry over, and the worker stays at 4.15, so there's nothing to reinstall.
+
+### Fixed
+- **Games in a container's PID namespace** (possible with Proton under Steam's runtime). 4.15's stricter focus check compared the window's `_NET_WM_PID` only with the game's host PIDs. Wine inside a PID namespace writes its PID from inside the namespace, which can be a different process on the host, such as PID 1, so the game window could have been refused and mouse look not turn on. The game processes' PIDs inside their namespace (`NSpid`) now count too. Windows of other programs are still refused.
+- `--cleanup` now also removes the key probe results (`key-probe.json`) and the log of a game started by the probe (`probe-launch.log`). Before, the config and data folders were left behind.
+- A run with nothing to remember no longer creates an empty `~/.config/refragmented-linux` folder (a side effect of 4.15's config lock).
+
+### Tests
+- A real stand-in game process in a PID namespace whose window names PID 1 counts, and doesn't count without that process. The game window PIDs include namespace PIDs. `--cleanup` removes the probe files and folders. Remembering nothing creates no folder.
+
 ## [Patch 4.15] - review fixes: safer saving, devices, focus, blocking and worker startup
 
 Fixes for the upstream review of the pull request. The main aim: the companion must never leave a key stuck or act outside the game. Saved settings carry over. **Wayland users:** the worker is now 4.15; run `python3 refragmented-linux.py --reinstall-worker` once (the companion offers it).

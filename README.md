@@ -24,17 +24,18 @@ It never modifies the game's files, and it does not distribute the game or its a
 
 - **Mouse look:** mouse movement turns the camera left and right (`J`/`L`) and zooms it in and out (`I`/`K`) through the game's own camera keys, with adjustable sensitivity and optional inversion of the zoom direction.
 - **Scroll zoom:** optionally moves zoom (`I`/`K`) from vertical mouse movement to the scroll wheel, so the mouse only turns the camera. Toggled in game with F9, with speed keys.
-- **Mouse buttons and extra keys** for the Circle, Cross, Square, and Triangle buttons.
+- **Mouse buttons and extra keys** for the Circle, Cross, Square, and Triangle buttons, and for L1, R1, L2, R2, L3, and R3.
+- **Key probe** (`--probe-keys`): finds which keyboard key does what in the game, one key at a time.
 - **Remappable controls:** move any of the helper's controls to other keys or mouse buttons, including the side buttons. Keys the game uses are blocked, and controllers are never touched.
 - **Optional real-key blocking:** stop your physical `I J K L X Z F M` presses from reaching the game while the helper's own presses still work.
-- **Locked to the game:** the game window is found from the game client, `Epitaph.exe` or the older `Re-Fragment.exe`, by window class, process ID, and your Wine/Proton prefix, so title changes between patches don't matter. The mouse is released automatically when the game loses focus or exits.
+- **Locked to the game:** the game window is found from the game client, `Epitaph.exe` or the older `Re-Fragment.exe`, by process ID and your Wine/Proton prefix (window class only for windows without a process ID), so title changes between patches don't matter and other programs' windows never count. The mouse is released automatically when the game loses focus or exits.
 - **Steam Deck support** in Desktop Mode and Gaming Mode, with no root, no system changes, and a one-command user-only install of python-xlib.
 - **Wayland support** through a separately authorized, focus-locked evdev/uinput worker, with an optional scoped passwordless launch.
 - **Runner and prefix discovery:** System Wine, Valve Proton, Proton-GE, Lutris, Bottles, and Heroic runners (newest Proton-GE first), and any prefix that contains the game. When several are found, you pick from a numbered list.
 - **Remembers your settings** in `~/.config/refragmented-linux/config.json`: options you type are kept for the next run, and the first run offers to save everything it detected.
-- **Shortcuts:** an application menu entry and a Steam non-Steam game shortcut, with a launcher wrapper that opens a terminal only when it needs one.
-- **Installation checks** with setup commands tailored to your runner, automatic exit when the game's prefix closes, and a full `--cleanup`.
-- **File and system checker** (`--check-files`): one report on every file the toolkit uses or creates, plus checklists of what the X11 helper and the Wayland worker need on this computer and what is missing.
+- **Shortcuts**, one at a time: the game or the settings window, in the application menu, on the desktop, or (for the game) in Steam as a non-Steam game, with a launcher wrapper that opens a terminal only when it needs one.
+- **Installation checks** with setup commands tailored to your runner, automatic exit when the game's prefix closes, and a full `--cleanup` that lists anything left behind.
+- **File and system checker** (`--check-files`): one report on every file the toolkit uses or creates, plus checklists of what the X11 helper and the Wayland worker need on this computer, with a suggested fix for every problem (the exact command), and a numbered list of fixes at the end.
 - **Run logs**: every run is logged, also from a terminal, and the newest three are kept (`--no-logs` turns this off).
 - **Optional settings window** (`refragmented-gui.py`): toggles, sliders, key remapping, runner and folders, the checks, shortcuts, and every tool, in a separate program with light and dark looks that follow your desktop. Everything in it also works from the command line.
 
@@ -88,7 +89,7 @@ It follows your desktop's light or dark setting (through the desktop portal, or 
 - **Controls:** sliders with their minimum and maximum shown, plus a box to type an exact value (sensitivity can be typed up to 100), on/off switches for invert, scroll zoom at start, and setting the game's camera speed, and buttons for camera feel, camera keys, and real-key blocking. Each choice explains itself. The tab also shows the command that saves the same settings.
 - **Key remapping:** each action shows its keys and buttons. Press **+ Add** and then the key, or click the mouse button, or pick from a list (handy on a Steam Deck without a keyboard). Keys the game uses are refused with the reason, an input used by another action can be moved after asking, and each action resets on its own or all at once.
 - **Game & runner:** the runner (automatic, best Wine, best Proton, any detected build, or a file you choose), the prefix (with **Find prefixes**), the game and Steam folders, the input backend, the window title, the **Keep logs** switch, and the window's theme.
-- **Checks:** the file checker and the X11 and Wayland checklists as one list in three groups (Files, X11 / XWayland, Wayland worker). Select a row to read all of it; double-click copies it. Parts that only the other input backend needs are marked **Miss** rather than failed.
+- **Checks:** the file checker and the X11 and Wayland checklists as one list in five groups (Settings, Game, Shortcuts and logs, X11 / XWayland, Wayland worker). Select a row to read all of it and its fix; double-click copies the row. **Copy fix** copies the fix command, and **Run fix** runs it when no root is needed (fixes that need root, such as installing the worker, open in a terminal, where sudo asks for your password). The list is checked again afterwards. Parts that only the other input backend needs are marked **Miss** rather than failed.
 - **Shortcuts & tools:** every shortcut you can create, grouped by what it opens (the game, or the settings window) and where it goes, each with its state and a Create (or Update) and Remove button; and buttons for checking the installation, python-xlib, the Wayland worker, logs, forgetting saved settings, and the full cleanup.
 
 Every button runs the matching command-line option. Its output appears in the **Output** pane, which opens by itself at the bottom of the window and can be resized by dragging its edge, or opened and closed with the Output button.
@@ -166,7 +167,7 @@ When each input works:
 
 ### Blocking real game keys
 
-The helper drives the game through eight keys: `I`/`J`/`K`/`L` for the camera and `X`/`Z`/`F`/`M` for the face buttons. With `--block-real-keys`, your own presses of those eight keys on the keyboard stop reaching the game, while the helper's presses still do. Every other key, and any controller, works as normal.
+The helper drives the game through `I`/`J`/`K`/`L` for the camera, `X`/`Z`/`F`/`M` for the face buttons, and, when you bind them, `Q`/`E`/`1`/`2`/`C`/`V` for L1 to R3. With `--block-real-keys`, your own presses of the eight camera and face-button keys on the keyboard stop reaching the game, while the helper's presses still do. Every other key, and any controller, works as normal.
 
 | Mode | Real presses of the eight keys are blocked |
 | --- | --- |
@@ -502,10 +503,10 @@ The worker needs a separate keyboard device and a relative mouse; a device that 
 
 ```bash
 sudo sh wayland-worker.sh --uninstall         # just the worker
-python3 refragmented-linux.py --cleanup       # the worker, config.json, and all shortcuts
+python3 refragmented-linux.py --cleanup       # the worker, config.json, key probe results, logs, and all shortcuts
 ```
 
-`--uninstall` removes the service account, the worker, the sudoers rule, and the project's udev and module-load files, without touching unrelated input permissions. Reboot if device permissions don't update. `--cleanup` lists everything it will remove and asks before changing anything; your prefix and game files are never deleted.
+`--uninstall` removes the service account, the worker, the sudoers rule, and the project's udev and module-load files, without touching unrelated input permissions. Reboot if device permissions don't update. `--cleanup` lists everything it will remove and asks before changing anything; your prefix and game files are never deleted. At the end it lists anything still left behind (a folder that still holds your own files, a Steam shortcut while Steam was running, the worker if its uninstall failed, changes from older instructions) with the command that removes each.
 
 ### Migrating from older instructions
 
@@ -567,7 +568,7 @@ Options in the first sixteen rows (`--sensitivity` to `--install-dir`) are remem
 | `--cleanup` | After confirmation, uninstall the worker and remove `config.json`, all shortcuts, the launch logs, and python-xlib from `--install-xlib` | |
 | `--yes` | With `--cleanup`, confirm in advance instead of asking (for scripts and the settings window) | |
 | `--probe-keys [MODE]` | Find the game's keys one key at a time: `ask` (default), `watch`, `results`, `reset`; see [Finding the game's keys](#finding-the-games-keys---probe-keys) | |
-| `--check-files` | Report on every file the toolkit uses or creates, and change nothing; exit status 1 if something is wrong | |
+| `--check-files` | Report on every file the toolkit uses or creates and on what each input backend needs, with a fix for each problem; changes nothing; exit status 1 if something is wrong | |
 
 Only one of the options that "exit" can be used at a time (`--bind` itself can be repeated). `python3 refragmented-linux.py --help` shows every option by group, the in-game keys, examples, and the exit codes.
 
@@ -594,7 +595,15 @@ Run with `sudo sh wayland-worker.sh OPTION`; without an option it prints its hel
 
 ## Troubleshooting
 
-Start with `python3 refragmented-linux.py --check-files` (or the settings window's **Checks** tab): it reports on your saved settings, runner, prefix, game files, shortcuts, and logs, then checklists for the X11 helper (DISPLAY, python-xlib, the X server and its XTEST, XInput 2.1 and XFIXES extensions, the Deck trackpad) and the Wayland worker (session, python3-evdev, `/dev/uinput`, the `input` group, installer tools, the installed worker and its version, service account, udev rule, passwordless start). Each line is `OK`, `WARN`, `FAIL`, or `MISS` (needed only by the input backend this session doesn't use), with what to do. It changes nothing. Then look at the newest [log](#logs).
+Start with `python3 refragmented-linux.py --check-files` (or the settings window's **Checks** tab). It changes nothing and reports in five groups:
+
+- **Settings:** `config.json` (readable, valid values, private), the settings folder, saved key bindings that are no longer allowed, logs turned off, key probe results.
+- **Game:** the runner (and `ntlm_auth` for Wine), the prefix (exists, belongs to you, writable, free disk space), the launcher and game program, links inside the install, the game's settings and its renderer.
+- **Shortcuts and logs:** the launcher wrapper and what it starts, each shortcut and whether the script it starts still exists, the worker script's version, the settings window and Python's Tk, and the last run's log and startup errors.
+- **X11 / XWayland:** DISPLAY, python-xlib, the X server and its XTEST, XInput 2.1 and XFIXES extensions, whether your keyboard layout has every game key, whether your desktop publishes the active window, and the Deck trackpad.
+- **Wayland worker:** the session, python3-evdev, `/dev/uinput`, the `input` group, installer tools, the installed worker and its version, service account, udev rule, uinput at boot, passwordless start, and leftovers from older instructions (your user in the `input` group, an old sudoers or udev rule).
+
+Each line is `OK`, `WARN`, `FAIL`, `MISS` (needed only by the input backend this session doesn't use) or `--` (information). Every problem has a `Fix:` line with the exact command, using your distribution's package names, and the report ends with the fixes in order. Then look at the newest [log](#logs).
 
 ### Messages you may see
 

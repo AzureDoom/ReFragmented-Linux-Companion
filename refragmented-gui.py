@@ -23,7 +23,7 @@ import sys
 import threading
 from pathlib import Path
 
-GUI_VERSION = "4.15"
+GUI_VERSION = "4.17"
 COMPANION_NAME = "refragmented-linux.py"
 
 TK_MISSING_HELP = (
@@ -978,11 +978,27 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             bar.pack(side="right", fill="y")
             self.tree.bind("<Double-1>", self.copy_tree_row)
             self.tree.bind("<<TreeviewSelect>>", self.show_tree_row)
-            self.detail = ttk.Label(tab, text="Select a row to read all of it; double-click copies it. MISS: "
-                                              "needed only by the input backend this session doesn't use.",
-                                    style="BgMuted.TLabel", wraplength=1000, justify="left")
-            self.detail.grid(row=2, column=0, sticky="ew")
-            tab.bind("<Configure>", lambda e: self.detail.configure(wraplength=max(300, e.width - 40)), add="+")
+            foot = ttk.Frame(tab, style="Bg.TFrame")
+            foot.grid(row=2, column=0, sticky="ew")
+            foot.columnconfigure(0, weight=1)
+            self.detail = ttk.Label(foot, text="Select a row to read all of it and see how to fix it; double-click "
+                                               "copies it. MISS: needed only by the input backend this session "
+                                               "doesn't use.", style="BgMuted.TLabel", wraplength=800,
+                                    justify="left")
+            self.detail.grid(row=0, column=0, sticky="ew")
+            self.fix_label = ttk.Label(foot, text="", style="TLabel", wraplength=800, justify="left")
+            self.fix_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+            buttons = ttk.Frame(foot, style="Bg.TFrame")
+            buttons.grid(row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
+            self.run_fix_button = ttk.Button(buttons, text="Run fix", style="Accent.TButton", command=self.run_fix)
+            self.run_fix_button.pack(side="left")
+            self.copy_fix_button = ttk.Button(buttons, text="Copy fix", command=self.copy_fix)
+            self.copy_fix_button.pack(side="left", padx=(8, 0))
+            for button in (self.run_fix_button, self.copy_fix_button):
+                button.state(["disabled"])
+            self.check_rows: dict[str, object] = {}
+            foot.bind("<Configure>", lambda e: [w.configure(wraplength=max(300, e.width - 300))
+                                                 for w in (self.detail, self.fix_label)], add="+")
 
         def build_tools(self):
             tab = ScrollFrame(self.notebook)
@@ -1421,6 +1437,7 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                     self.log(f"error: {exc}", "err")
                     return
             self.tree.delete(*self.tree.get_children())
+            self.check_rows = {}
             icons = {"ok": "✔ OK", "warn": "▲ Warn", "error": "✖ Fail", "info": "• —", "missing": "○ Miss"}
             first = None
             for group in rf.CHECK_GROUPS:
@@ -1432,11 +1449,14 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 for check in members:
                     iid = self.tree.insert(parent, "end", text=check.item,
                                            values=(icons[check.status], check.detail), tags=(check.status,))
+                    self.check_rows[iid] = check
                     if first is None and check.status in ("error", "warn"):
                         first = iid
             errors = sum(ch.status == "error" for ch in checks)
             warnings = sum(ch.status == "warn" for ch in checks)
+            fixes = rf.suggested_fixes(checks)
             self.summary.configure(text=f"{errors} problem(s), {warnings} warning(s)" +
+                                   (f"  ·  {len(fixes)} suggested fix(es)" if fixes else "") +
                                    ("  ·  unsaved settings included" if self.dirty else ""))
             self.log(f"$ python3 {COMPANION_NAME} --check-files  (checked {len(checks)} items)", "cmd")
             if first:
@@ -1456,10 +1476,41 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             item = self.tree.item(selected[0])
             return f"{item['text']}: {item['values'][1] if len(item['values']) > 1 else ''}"
 
+        def selected_check(self):
+            selected = self.tree.selection()
+            return self.check_rows.get(selected[0]) if selected else None
+
         def show_tree_row(self, _event=None):
             text = self.tree_row_text()
             if text:
                 self.detail.configure(text=text)
+            check = self.selected_check()
+            fix = check.fix if check is not None else ""
+            word = "Fix" if check is not None and check.status in rf.PROBLEM_STATUSES else "Tip"
+            self.fix_label.configure(text=f"{word}: {fix}" if fix else "")
+            self.copy_fix_button.state(["!disabled"] if fix else ["disabled"])
+            self.run_fix_button.state(["!disabled"] if check is not None and check.run else ["disabled"])
+            self.run_fix_button.configure(text="Run fix in a terminal" if check is not None and check.terminal
+                                          else "Run fix")
+
+        def copy_fix(self):
+            check = self.selected_check()
+            if check is not None and check.fix:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(check.fix)
+                self.log(f"Copied: {check.fix}", "note")
+
+        def run_fix(self):
+            check = self.selected_check()
+            if check is None or not check.run:
+                return
+            argv = list(check.run)
+            if check.terminal:
+                if not self.run_argv_in_terminal(argv, check.item):
+                    messagebox.showinfo("Run fix", "No terminal app was found. Run this in a terminal:\n\n"
+                                        + check.fix, parent=self.root)
+                return
+            self.run_argv(argv, on_done=lambda _status: self.check_files())
 
         def copy_tree_row(self, _event=None):
             text = self.tree_row_text()
@@ -1489,15 +1540,18 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             return [sys.executable, str(companion)] + args
 
         def run_cli(self, args: list[str], on_done=None):
+            self.run_argv(self.companion_cmd(args), on_done, f"python3 {COMPANION_NAME} {shlex.join(args)}")
+
+        def run_argv(self, argv: list[str], on_done=None, shown: str | None = None):
             if self.proc is not None and self.proc.poll() is None:
                 messagebox.showinfo("Busy", "Another command is still running. Wait for it or press Stop.",
                                     parent=self.root)
                 return
             self.toggle_output(True)
-            self.log(f"$ python3 {COMPANION_NAME} {shlex.join(args)}", "cmd")
+            self.log(f"$ {shown or shlex.join(argv)}", "cmd")
             env = dict(os.environ, PYTHONUNBUFFERED="1")
             try:
-                self.proc = subprocess.Popen(self.companion_cmd(args), stdin=subprocess.DEVNULL,
+                self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                              errors="replace", env=env, cwd=str(companion.parent))
             except OSError as exc:
@@ -1556,11 +1610,15 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 self.log("Stopping…", "note")
 
         def run_in_terminal(self, args: list[str], title: str) -> bool:
+            return self.run_argv_in_terminal(self.companion_cmd(args), title,
+                                             f"python3 {COMPANION_NAME} {shlex.join(args)}")
+
+        def run_argv_in_terminal(self, argv: list[str], title: str, shown: str | None = None) -> bool:
             terminal = find_terminal()
             if terminal is None:
                 return False
-            cmd = in_terminal(terminal, self.companion_cmd(args))
-            self.log(f"$ python3 {COMPANION_NAME} {shlex.join(args)}   (in a terminal: {terminal[0]})", "cmd")
+            cmd = in_terminal(terminal, argv)
+            self.log(f"$ {shown or shlex.join(argv)}   (in a terminal: {terminal[0]})", "cmd")
             try:
                 subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, cwd=str(companion.parent))
             except OSError as exc:

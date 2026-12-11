@@ -743,6 +743,8 @@ def remembered_settings(args: argparse.Namespace, settings: Settings, runner: Ru
 
 def remember_settings(changes: dict) -> None:
     """Save the command-line settings at exit; a scroll speed changed in game wins over --scroll-step."""
+    if not changes:
+        return
     with config_lock():  # a scroll speed saved from the worker's thread can't slip in between
         if scroll_step_changed_in_game:
             changes.pop("scroll_step", None)
@@ -1900,7 +1902,7 @@ def remove_shortcuts_items(steam_path: Path | None = None) -> list[str]:
     removed: list[str] = []
     for path in (DESKTOP_FILE, SETTINGS_DESKTOP_FILE, Path.home() / "Desktop" / DESKTOP_FILE.name,
                  Path.home() / "Desktop" / SETTINGS_DESKTOP_FILE.name, WRAPPER_SCRIPT,
-                 *run_log_paths(), STARTUP_LOG, GUI_LOG):
+                 *run_log_paths(), STARTUP_LOG, GUI_LOG, PROBE_LAUNCH_LOG):
         if is_file(path):
             path.unlink()
             removed.append(str(path))
@@ -2198,6 +2200,7 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None, assume_yes: b
     print(f"  4. Remove launcher wrapper script ({WRAPPER_SCRIPT})")
     print("  5. Remove ReFragmented non-Steam game shortcuts from Steam (shortcuts.vdf)")
     print(f"  6. Remove python-xlib installed with --install-xlib ({USER_LIBS}) if present")
+    print(f"  7. Delete key probe results ({PROBE_PATH}) if present")
     print("Note: Your Wine/Proton prefix and game files will NOT be deleted.\n")
 
     if assume_yes:
@@ -2220,6 +2223,9 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None, assume_yes: b
             if status != 0:
                 warn(f"Wayland worker uninstaller exited with status {status}.")
 
+    if is_file(PROBE_PATH):
+        PROBE_PATH.unlink()
+        print(f"Removed key probe results: {PROBE_PATH}")
     if remove_config():
         print(f"Removed configuration: {CONFIG_PATH}")
     else:
@@ -2233,7 +2239,45 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None, assume_yes: b
         print(f"Removed shortcut item: {item}")
     if not removed:
         print("No .desktop or Steam shortcuts found.")
+    leftovers = cleanup_leftovers(steam_path)
+    if leftovers:
+        print("\nLeft behind (each with how to remove it):")
+        for what, fix in leftovers:
+            print(f"  - {what}\n    Fix: {fix}")
+    else:
+        print("\nNothing of the toolkit is left behind. Your Wine/Proton prefix and game files were kept.")
     print("\nCleanup complete.")
+
+
+def cleanup_leftovers(steam_path: Path | None = None) -> list[tuple[str, str]]:
+    """What --cleanup couldn't remove or doesn't touch, with how to remove each."""
+    left: list[tuple[str, str]] = []
+    for folder in (CONFIG_DIR, WRAPPER_DIR):
+        if is_dir(folder):
+            names = sorted(p.name for p in safe_listdir(folder))
+            left.append((f"{folder} still holds: {', '.join(names) or 'nothing'}",
+                         f"rm -r {shlex.quote(str(folder))} (only if you don't need those files)"))
+    if is_dir(USER_LIBS):
+        left.append((f"{USER_LIBS} (python-xlib)", f"rm -r {shlex.quote(str(USER_LIBS))}"))
+    for path in (DESKTOP_FILE, SETTINGS_DESKTOP_FILE):
+        if is_file(path):
+            left.append((str(path), f"rm {shlex.quote(str(path))}"))
+    for path in steam_shortcut_files(steam_path):
+        left.append((f"Steam shortcut in {path}", "close Steam, then run --cleanup again "
+                     f"(or {companion_command('--remove-shortcut', 'game-steam')})"))
+    if is_wayland_worker_installed():
+        script = find_wayland_worker_script()
+        left.append(("the Wayland input worker", shlex.join(["sudo", "sh", str(script), "--uninstall"])
+                     if script else f"sudo sh {WORKER_SCRIPT_NAME} --uninstall (from the release zip)"))
+    if "input" in user_groups() and not is_steamos():
+        left.append(("your user is in the 'input' group (older instructions)",
+                     "if added only for this toolkit: sudo gpasswd -d \"$USER\" input"))
+    if LEGACY_SUDOERS.exists():
+        left.append((str(LEGACY_SUDOERS), f"sudo rm {LEGACY_SUDOERS}"))
+    for rule in LEGACY_UDEV_RULES:
+        if rule.exists():
+            left.append((str(rule), f"if made only for this toolkit: sudo rm {rule} && sudo udevadm control --reload"))
+    return left
 
 
 # --- Run logs ---
@@ -2532,20 +2576,82 @@ def check_installation(prefix: Path, install: Path) -> list[str]:
     return problems
 
 
-# --- File checker (--check-files and the GUI's Files tab) ---
+# --- File checker (--check-files and the settings window's Checks tab) ---
 
 
 @dataclass(frozen=True)
 class FileCheck:
-    # "ok", "warn", "error", "info" (optional item not present) or "missing" (needed only by the input
-    # backend this session doesn't use, so it isn't counted as a problem)
+    """One line of --check-files and of the settings window's Checks tab.
+
+    status: "ok", "warn", "error", "info" (optional, or nothing to do) or "missing" (needed only by
+    the input backend this session doesn't use, so it isn't counted as a problem).
+    fix: what to do about it, in words, with the exact command where there is one.
+    run: a command that applies the fix without root, if there is one (the window's "Run fix").
+    terminal: run needs a terminal (it asks for a password or confirmation).
+    """
     status: str
     item: str
     detail: str
-    group: str = "Files"
+    group: str = "Settings"
+    fix: str = ""
+    run: tuple[str, ...] = ()
+    terminal: bool = False
 
 
-CHECK_GROUPS = ("Files", "X11 / XWayland", "Wayland worker")
+CHECK_GROUPS = ("Settings", "Game", "Shortcuts and logs", "X11 / XWayland", "Wayland worker")
+PROBLEM_STATUSES = ("error", "warn")
+
+# Package names by distribution family, for suggested install commands.
+PACKAGE_MANAGERS = {
+    "debian": ("sudo apt install", {"xlib": "python3-xlib", "evdev": "python3-evdev", "tk": "python3-tk",
+                                    "wine": "wine", "winbind": "winbind", "tools": "passwd procps udev kmod sudo"}),
+    "fedora": ("sudo dnf install", {"xlib": "python3-xlib", "evdev": "python3-evdev", "tk": "python3-tkinter",
+                                    "wine": "wine", "winbind": "samba-winbind-clients",
+                                    "tools": "shadow-utils procps-ng systemd-udev kmod sudo"}),
+    "arch": ("sudo pacman -S", {"xlib": "python-xlib", "evdev": "python-evdev", "tk": "tk", "wine": "wine",
+                                "winbind": "samba", "tools": "shadow procps-ng systemd kmod sudo"}),
+    "suse": ("sudo zypper install", {"xlib": "python3-python-xlib", "evdev": "python3-evdev", "tk": "python3-tk",
+                                     "wine": "wine", "winbind": "samba-winbind",
+                                     "tools": "shadow procps udev kmod sudo"}),
+}
+
+
+def distro_family(path: Path | None = None) -> str | None:
+    """debian, fedora, arch or suse from /etc/os-release (ID and ID_LIKE), or None."""
+    try:
+        text = (path or OS_RELEASE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    ids: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(("ID=", "ID_LIKE=")):
+            ids += line.split("=", 1)[1].strip().strip('"').lower().split()
+    for family, names in (("debian", ("debian", "ubuntu", "linuxmint", "pop")),
+                          ("fedora", ("fedora", "rhel", "centos", "nobara", "bazzite")),
+                          ("arch", ("arch", "manjaro", "endeavouros", "cachyos")),
+                          ("suse", ("suse", "opensuse", "opensuse-tumbleweed", "opensuse-leap"))):
+        if any(i in names for i in ids):
+            return family
+    return None
+
+
+def install_command(package: str) -> str:
+    """The command that installs one of PACKAGE_MANAGERS' packages here, or a generic hint."""
+    family = distro_family()
+    if family is None:
+        names = sorted({pkgs[package] for _cmd, pkgs in PACKAGE_MANAGERS.values()})
+        return f"install it with your package manager (it is called {' or '.join(names)})"
+    command, packages = PACKAGE_MANAGERS[family]
+    return f"{command} {packages[package]}"
+
+
+def companion_command(*args: str) -> str:
+    """The exact command line that runs this companion with these options."""
+    return shlex.join(["python3", str(companion_path()), *args])
+
+
+def companion_argv(*args: str) -> tuple[str, ...]:
+    return (sys.executable, str(companion_path()), *args)
 
 
 def xlib_location() -> str | None:
@@ -2578,103 +2684,276 @@ def wrapper_companion(wrapper: Path = WRAPPER_SCRIPT) -> Path | None:
     return Path(parts[0]) if parts else None
 
 
+def saved_binding_problems(raw: object) -> list[tuple[str, str]]:
+    """(action, reason) for each saved binding that is ignored, without printing anything."""
+    if not isinstance(raw, dict):
+        return []
+    problems = []
+    for action, value in raw.items():
+        try:
+            if not isinstance(value, list):
+                raise BindingError("expected a list of inputs")
+            parse_binding_inputs(action, value or ["none"])
+        except BindingError as exc:
+            problems.append((str(action), str(exc)))
+    return problems
+
+
+def last_run_problem(path: Path = WRAPPER_LOG) -> str | None:
+    """The last error line of the newest run log (an 'error:' line or a Python traceback), if any."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - 65536))
+            lines = handle.read().decode(errors="replace").splitlines()
+    except OSError:
+        return None
+    found = None
+    for index, line in enumerate(lines):
+        if line.startswith("error: ") or line.startswith("  ERROR: "):
+            found = line.strip()
+        elif line.startswith("Traceback (most recent call last)"):
+            found = next((n.strip() for n in reversed(lines[index:]) if n and not n.startswith(" ")), line)
+    return found
+
+
+def desktop_entry_target(path: Path) -> Path | None:
+    """The script a .desktop entry starts (the first absolute path in its Exec line), if any."""
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Exec="):
+                for word in shlex.split(line[5:].replace("\\\\", "\\")):
+                    if word.startswith("/") and word.endswith((".py", ".sh")):
+                        return Path(word)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def script_worker_version(script: Path) -> str | None:
+    try:
+        match = re.search(r"^WORKER_VERSION = '([^']+)'", script.read_text(encoding="utf-8", errors="replace"),
+                          re.MULTILINE)
+    except OSError:
+        return None
+    return match.group(1) if match else None
+
+
+def free_space(path: Path) -> int | None:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize
+
+
 def file_report(prefix: Path, install: Path, runner: Runner | None,
                 steam_path: Path | None = None, backend: str = "auto") -> list[FileCheck]:
-    """Check every file the toolkit uses or creates. Reads only; changes nothing."""
-    checks: list[FileCheck] = []
-    add = lambda status, item, detail: checks.append(FileCheck(status, item, detail))  # noqa: E731
+    """Check every file the toolkit uses or creates, with a suggested fix for each problem.
 
-    # Saved settings
+    Reads only; changes nothing.
+    """
+    checks: list[FileCheck] = []
+
+    def add(group: str, status: str, item: str, detail: str, fix: str = "", run: tuple[str, ...] = (),
+            terminal: bool = False) -> None:
+        checks.append(FileCheck(status, item, detail, group, fix, run, terminal))
+
+    # --- Settings ---
+    g = "Settings"
+    data: dict = {}
     if not is_file(CONFIG_PATH):
-        add("info", "Saved settings", f"none yet ({CONFIG_PATH}); built-in defaults are used")
+        add(g, "info", "Saved settings", f"none yet ({CONFIG_PATH}); built-in defaults are used",
+            f"optional: save your settings with {companion_command('--save-only', '--wine-prefix', str(prefix))} "
+            "or the window's Save button")
     else:
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("not a JSON object")
         except (OSError, ValueError) as exc:
-            add("error", "Saved settings", f"{CONFIG_PATH} is unreadable ({exc}); --clear-defaults resets it")
+            data = {}
+            add(g, "error", "Saved settings", f"{CONFIG_PATH} can't be read ({exc}), so built-in defaults are used",
+                f"start over with {companion_command('--clear-defaults')}", companion_argv("--clear-defaults"))
         else:
             # null values were written by earlier releases for "not set"; they are harmless.
-            ignored = sorted(k for k in set(data) - set(load_saved_config()) - {"version"} if data[k] is not None)
-            mode = CONFIG_PATH.stat().st_mode & 0o777
-            detail = f"{CONFIG_PATH} ({len(data) - 1 if 'version' in data else len(data)} values)"
+            ignored = sorted(k for k in set(data) - set(load_saved_config()) - {"version", "bindings"}
+                             if data[k] is not None)
+            count = len(data) - ("version" in data)
             if ignored:
-                add("warn", "Saved settings", f"{detail}; ignored invalid values: {', '.join(ignored)}")
-            elif mode & 0o077:
-                add("warn", "Saved settings", f"{detail}; readable by other users (mode {mode:o})")
+                add(g, "warn", "Saved settings", f"{CONFIG_PATH} ({count} values); invalid values are ignored: "
+                    f"{', '.join(ignored)}", f"save them again with valid values, for example "
+                    f"{companion_command('--save-only', '--' + ignored[0].replace('_', '-'), 'VALUE')}, or "
+                    f"start over with {companion_command('--clear-defaults')}")
             else:
-                add("ok", "Saved settings", detail)
+                add(g, "ok", "Saved settings", f"{CONFIG_PATH} ({count} values)")
+            mode = CONFIG_PATH.stat().st_mode & 0o777
+            if mode & 0o077:
+                add(g, "warn", "Settings privacy", f"{CONFIG_PATH} can be read by other users (mode {mode:o})",
+                    f"chmod 600 {shlex.quote(str(CONFIG_PATH))}", ("chmod", "600", str(CONFIG_PATH)))
+    if is_dir(CONFIG_DIR) and not os.access(CONFIG_DIR, os.W_OK | os.X_OK):
+        add(g, "error", "Settings folder", f"{CONFIG_DIR} isn't writable, so nothing can be saved",
+            f"chmod u+rwx {shlex.quote(str(CONFIG_DIR))}", ("chmod", "u+rwx", str(CONFIG_DIR)))
+    bad_bindings = saved_binding_problems(data.get("bindings"))
+    for action, reason in bad_bindings:
+        add(g, "warn", f"Binding: {action}", f"saved binding ignored ({reason}); its default is used",
+            f"{companion_command('--reset-bindings', action)}, then bind another key with "
+            f"{companion_command('--bind', action + '=KEY')}",
+            companion_argv("--reset-bindings", action) if action in ACTIONS else ())
+    if data.get("bindings") and not bad_bindings:
+        add(g, "ok", "Key bindings", f"changed: {', '.join(sorted(data['bindings']))}")
+    if data.get("logs") is False:
+        add(g, "info", "Run logs", "off (--no-logs): problems can't be looked up later",
+            f"turn them back on with {companion_command('--save-only', '--logs')}",
+            companion_argv("--save-only", "--logs"))
+    if is_file(PROBE_PATH):
+        add(g, "info", "Key probe results", str(PROBE_PATH),
+            f"show them with {companion_command('--probe-keys', 'results')}")
 
-    # Runner and prefix
+    # --- Game ---
+    g = "Game"
     if runner is None or not is_file(runner.executable):
-        add("error", "Runner", "no Wine or Proton found; install one or choose it with --runner")
+        add(g, "error", "Runner", "no Wine or Proton found",
+            f"install Wine ({install_command('wine')}) or Proton (in Steam), then pick it with "
+            f"{companion_command('--list-runners')} and --runner")
     else:
-        add("ok", "Runner", f"{runner.name} [{runner.kind}]: {runner.executable}")
+        add(g, "ok", "Runner", f"{runner.name} [{runner.kind}]: {runner.executable}")
+        if runner.kind == "wine" and shutil.which("ntlm_auth") is None:
+            add(g, "info", "ntlm_auth", "not installed: Wine prints 'ntlm_auth was not found' (harmless)",
+                f"optional: {install_command('winbind')}")
     if is_dir(prefix / "drive_c"):
-        add("ok", "Wine prefix", str(prefix))
+        try:
+            owner = (prefix / "drive_c").stat().st_uid
+        except OSError:
+            owner = os.getuid()
+        if owner != os.getuid():
+            add(g, "error", "Wine prefix", f"{prefix} belongs to another user (uid {owner}); Wine refuses it",
+                f"sudo chown -R \"$USER:\" {shlex.quote(str(prefix))}", terminal=True)
+        elif not os.access(prefix / "drive_c", os.W_OK):
+            add(g, "error", "Wine prefix", f"{prefix} isn't writable",
+                f"chmod -R u+w {shlex.quote(str(prefix))}", ("chmod", "-R", "u+w", str(prefix)))
+        else:
+            add(g, "ok", "Wine prefix", str(prefix))
+        space = free_space(prefix)
+        if space is not None and space < 2 * 1024 ** 3:
+            add(g, "warn", "Free disk space", f"{space / 1024 ** 3:.1f} GB free at {prefix}; game updates may fail",
+                "free some space on that drive (2 GB or more)")
     else:
-        add("error", "Wine prefix", f"{prefix} has no drive_c; run the launcher once (see --check-only)")
-
-    # Game files
+        add(g, "error", "Wine prefix", f"{prefix} has no drive_c (not set up yet, or the wrong folder)",
+            f"{companion_command('--check-only')} prints the setup steps; pick another prefix with --wine-prefix",
+            companion_argv("--check-only", "--non-interactive", "--wine-prefix", str(prefix)))
     launcher = launcher_in(install)
-    add("ok" if launcher else "error", "Game launcher",
-        str(launcher) if launcher else f"not found in {install} ({' or '.join(LAUNCHER_EXES)})")
+    add(g, "ok" if launcher else "error", "Game launcher",
+        str(launcher) if launcher else f"not found in {install} ({' or '.join(LAUNCHER_EXES)})",
+        "" if launcher else f"extract the launcher zip into {install}, or point --install-dir at the game folder")
     game = next((install / "Data" / n for n in GAME_EXES if is_file(install / "Data" / n)), None)
-    add("ok" if game else "error", "Game program",
-        str(game) if game else f"not found in {install / 'Data'} ({' or '.join(GAME_EXES)})")
+    add(g, "ok" if game else ("error" if launcher else "info"), "Game program",
+        str(game) if game else f"not found in {install / 'Data'} ({' or '.join(GAME_EXES)})",
+        "" if game else "start the launcher once and let it download the game")
     problems = [p for p in check_installation(prefix, install) if not p.startswith("Missing required file")]
     for problem in problems[:10]:
-        add("error", "Installation", problem)
+        add(g, "error", "Installation", problem, "move the game into the prefix as real folders (no links): "
+            f"{companion_command('--check-only')} explains")
     if len(problems) > 10:
-        add("error", "Installation", f"... plus {len(problems) - 10} more problems")
+        add(g, "error", "Installation", f"... plus {len(problems) - 10} more problems")
     settings_xml = install / GAME_SETTINGS
     if is_file(settings_xml):
         speed = game_camera_speed(install)
         backup = settings_xml.with_name(settings_xml.name + ".refragmented-orig.bak")
         note = "; original backed up" if is_file(backup) else ""
-        add("ok", "Game settings", f"{settings_xml} (camera speed "
-            f"{'unknown' if speed is None else f'{speed:g}'}{note})")
+        add(g, "ok", "Game settings", f"{settings_xml} (camera speed {'unknown' if speed is None else f'{speed:g}'}"
+            f"{note})")
+        renderer = game_renderer(install)
+        if renderer == "dx12" or (renderer == "auto" and runner is not None and runner.kind == "proton"):
+            add(g, "warn", "Renderer", f"'{renderer}': under Wine/Proton DirectX 12 can fail with 'Could not start "
+                "the graphics device'", f"set Renderer to Vulkan in the game's settings, or change <backend> to "
+                f"vulkan in {settings_xml}")
+        elif renderer:
+            add(g, "ok", "Renderer", renderer)
     else:
-        add("info", "Game settings", f"{settings_xml} not created yet (the game writes it on first start)")
+        add(g, "info", "Game settings", f"{settings_xml} not created yet (the game writes it on first start)")
 
-    # Shortcuts
+    # --- Shortcuts and logs ---
+    g = "Shortcuts and logs"
+    made = [t for t in SHORTCUT_TARGETS if SHORTCUT_TARGETS[t][0] == "game" and shortcut_exists(t, steam_path)]
+    redo = made[0] if made else "game-menu"
     if is_file(WRAPPER_SCRIPT):
         target = wrapper_companion()
+        fix, run = companion_command("--create-shortcut", redo), companion_argv("--create-shortcut", redo)
         if not os.access(WRAPPER_SCRIPT, os.X_OK):
-            add("warn", "Launcher wrapper", f"{WRAPPER_SCRIPT} is not executable; re-run --create-shortcuts")
+            add(g, "warn", "Launcher wrapper", f"{WRAPPER_SCRIPT} is not executable", fix, run)
         elif target is None or not is_file(target):
-            add("error", "Launcher wrapper", f"{WRAPPER_SCRIPT} starts {target or 'an unknown script'}, which "
-                "no longer exists; re-run --create-shortcuts")
+            add(g, "error", "Launcher wrapper", f"{WRAPPER_SCRIPT} starts {target or 'an unknown script'}, which "
+                "no longer exists, so game shortcuts fail", fix, run)
         elif target.resolve() != companion_path():
-            add("warn", "Launcher wrapper", f"{WRAPPER_SCRIPT} starts another copy ({target}); re-run "
-                "--create-shortcuts to use this one")
+            add(g, "warn", "Launcher wrapper", f"{WRAPPER_SCRIPT} starts another copy ({target})",
+                f"to use this copy: {fix}", run)
         else:
-            add("ok", "Launcher wrapper", str(WRAPPER_SCRIPT))
+            add(g, "ok", "Launcher wrapper", str(WRAPPER_SCRIPT))
+    elif made:
+        add(g, "error", "Launcher wrapper", f"{WRAPPER_SCRIPT} is missing, so game shortcuts fail",
+            companion_command("--create-shortcut", redo), companion_argv("--create-shortcut", redo))
     else:
-        add("info", "Launcher wrapper", "not created (made with any game shortcut)")
+        add(g, "info", "Launcher wrapper", "not created (made with any game shortcut)")
     for target, (kind, where) in SHORTCUT_TARGETS.items():
         label = f"{'Game' if kind == 'game' else 'Settings'} shortcut: {where.replace('Application ', 'app ').lower()}"
+        create = companion_command("--create-shortcut", target), companion_argv("--create-shortcut", target)
         if target == "game-steam":
             files = steam_shortcut_files(steam_path)
-            add("ok" if files else "info", label, ", ".join(map(str, files)) if files else
-                f"not created (--create-shortcut {target})")
+            if files:
+                add(g, "ok", label, ", ".join(map(str, files)))
+            else:
+                add(g, "info", label, "not created", f"optional: {create[0]} (with Steam closed)", create[1])
+            continue
+        path = shortcut_file(target)
+        if path is None or not is_file(path):
+            add(g, "info", label, "not created", f"optional: {create[0]}", create[1])
+            continue
+        starts = desktop_entry_target(path)
+        if starts is not None and not is_file(starts):
+            add(g, "error", label, f"{path} starts {starts}, which no longer exists", create[0], create[1])
         else:
-            path = shortcut_file(target)
-            add("ok" if is_file(path) else "info", label, str(path) if is_file(path) else
-                f"not created (--create-shortcut {target})")
-
+            add(g, "ok", label, str(path))
     worker_script = companion_path().parent / WORKER_SCRIPT_NAME
-    add("ok" if is_file(worker_script) else "warn", "Worker script",
-        str(worker_script) if is_file(worker_script) else f"{WORKER_SCRIPT_NAME} is missing next to this script")
-
-    # Logs
+    if not is_file(worker_script):
+        add(g, "warn", "Worker script", f"{WORKER_SCRIPT_NAME} is missing next to this script (only the Wayland "
+            "worker needs it)", "extract the whole release zip into one folder")
+    elif script_worker_version(worker_script) != WORKER_VERSION:
+        add(g, "warn", "Worker script", f"{worker_script} is version {script_worker_version(worker_script) or 'unknown'}"
+            f", this companion expects {WORKER_VERSION} (files from different releases)",
+            "extract the whole release zip into one folder")
+    else:
+        add(g, "ok", "Worker script", f"{worker_script} ({WORKER_VERSION})")
     gui = companion_path().parent / GUI_SCRIPT_NAME
-    add("ok" if is_file(gui) else "info", "Settings GUI",
-        str(gui) if is_file(gui) else f"{GUI_SCRIPT_NAME} not found next to this script (optional)")
-    for log in (*run_log_paths(), STARTUP_LOG, GUI_LOG):
-        if is_file(log):
-            add("info", "Log", f"{log} ({log.stat().st_size} bytes)")
+    if not is_file(gui):
+        add(g, "info", "Settings window", f"{GUI_SCRIPT_NAME} not found next to this script (optional)",
+            "extract the whole release zip into one folder")
+    else:
+        try:
+            tk_ok = subprocess.run([sys.executable, "-c", "import tkinter"], capture_output=True,
+                                   timeout=15).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            tk_ok = False
+        if tk_ok:
+            add(g, "ok", "Settings window", f"{gui} (Tk available)")
+        else:
+            add(g, "warn", "Settings window", f"{gui} can't open: Python's Tk (tkinter) is missing",
+                install_command("tk"))
+    logs = [p for p in run_log_paths() if is_file(p)]
+    if logs:
+        problem = last_run_problem(logs[0])
+        if problem:
+            add(g, "warn", "Last run", f"ended with: {problem}", f"read the whole log: {logs[0]}")
+        else:
+            add(g, "ok", "Run logs", f"{len(logs)} kept in {WRAPPER_DIR}; the last run shows no error")
+    if is_file(STARTUP_LOG):
+        try:
+            first = next((l for l in STARTUP_LOG.read_text(errors="replace").splitlines() if l.strip()), "")
+        except OSError:
+            first = ""
+        add(g, "warn", "Startup errors", f"a shortcut launch failed before logging started: {first}",
+            f"read {STARTUP_LOG}; the fix is usually in it")
     return checks + backend_checklist(backend)
 
 
@@ -2683,22 +2962,26 @@ def find_tool(name: str) -> str | None:
     return shutil.which(name) or shutil.which(name, path="/usr/sbin:/sbin:/usr/local/sbin")
 
 
-def x11_server_features() -> dict[str, bool] | str:
-    """Which X extensions the helper uses are present, or why the X server can't be checked."""
+def x11_server_features() -> dict[str, object] | str:
+    """What the X server offers the helper, or why it can't be checked.
+
+    Keys: XTEST, XFIXES, XInputExtension (2.1 or newer), EWMH (_NET_ACTIVE_WINDOW published) and
+    missing_keys (game keys the keyboard layout has no key for).
+    """
     if not os.environ.get("DISPLAY"):
         return "DISPLAY is not set"
     try:
-        X, _XK, display, _xtest = import_xlib()
+        X, XK, display, _xtest = import_xlib()
     except ToolError:
         return "python-xlib is missing"
     try:
-        with contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             disp = display.Display()
     except Exception as exc:  # Xlib raises several error types for a missing or refused display
         return f"can't connect to {os.environ.get('DISPLAY')}: {exc}"
     try:
-        features = {"XTEST": disp.has_extension("XTEST"), "XFIXES": disp.has_extension("XFIXES"),
-                    "XInputExtension": False}
+        features: dict[str, object] = {"XTEST": disp.has_extension("XTEST"), "XFIXES": disp.has_extension("XFIXES"),
+                                       "XInputExtension": False}
         info = disp.query_extension("XInputExtension")
         if info:
             try:
@@ -2708,13 +2991,34 @@ def x11_server_features() -> dict[str, bool] | str:
                 features["XInputExtension"] = (version.major_version, version.minor_version) >= (2, 1)
             except Exception:  # an older python-xlib
                 features["XInputExtension"] = False
+        try:
+            published, _active = ewmh_active_window(disp)
+        except Exception:
+            published = False
+        features["EWMH"] = published
+        features["missing_keys"] = [k for k in GAME_KEYS + BUTTON_KEYS
+                                    if not disp.keysym_to_keycode(XK.string_to_keysym(k))]
         return features
     finally:
         disp.close()
 
 
+def user_groups() -> set[str]:
+    try:
+        import grp
+        return {grp.getgrgid(g).gr_name for g in os.getgroups()}
+    except (ImportError, KeyError, OSError):
+        return set()
+
+
+# Files that instructions before the isolated worker had people create; the installer removes the
+# sudoers one, the rest are undone by hand (README: Migrating from older instructions).
+LEGACY_SUDOERS = Path("/etc/sudoers.d/refragmented")
+LEGACY_UDEV_RULES = (Path("/etc/udev/rules.d/99-refragmented-uinput.rules"), Path("/etc/udev/rules.d/99-uinput.rules"))
+
+
 def backend_checklist(backend: str = "auto") -> list[FileCheck]:
-    """What the X11 helper and the Wayland worker each need, marking what is missing.
+    """What the X11 helper and the Wayland worker each need, with a fix for each missing part.
 
     Missing parts of the backend this session would use are problems; missing parts of the other one
     are only listed ("missing"), since they aren't needed here.
@@ -2723,97 +3027,165 @@ def backend_checklist(backend: str = "auto") -> list[FileCheck]:
     active = resolve_backend(backend)
     session = detect_session()
 
-    def add(group: str, needed: bool, ok: bool, item: str, detail: str, fix: str = "", optional: bool = False):
+    def add(group: str, needed: bool, ok: bool, item: str, detail: str, fix: str = "", optional: bool = False,
+            run: tuple[str, ...] = (), terminal: bool = False) -> None:
         if ok:
             status = "ok"
         elif not needed:
             status = "missing"
         else:
             status = "warn" if optional else "error"
-        checks.append(FileCheck(status, item, detail if ok or not fix else f"{detail}; {fix}", group))
+        checks.append(FileCheck(status, item, detail, group, "" if ok else fix, () if ok else run, terminal))
 
     # X11 / XWayland
     g, need = "X11 / XWayland", active == "x11"
     where = "Steam Deck Gaming Mode (gamescope)" if in_gamescope_session() else f"{session} session"
     checks.append(FileCheck("info", "Backend", f"this session uses the {'X11 helper' if need else 'Wayland worker'} "
-                            f"({where}{', SteamOS' if is_steamos() else ''})", g))
+                            f"({where}{', SteamOS' if is_steamos() else ''})", g,
+                            "" if backend == "auto" else f"chosen with --backend {backend}; "
+                            f"{companion_command('--save-only', '--backend', 'auto')} picks it automatically"))
     # Without DISPLAY (for example over SSH) the X server can't be judged from here: a warning only.
     add(g, need, bool(os.environ.get("DISPLAY")), "DISPLAY", os.environ.get("DISPLAY") or "not set",
-        "run this from your desktop session to check the X server", optional=True)
+        "run this from your desktop session (not over SSH) to check the X server", optional=True)
     xlib = xlib_location()
     add(g, need, bool(xlib), "python-xlib", xlib or "not installed",
-        "--install-xlib (no root), or your package manager (python3-xlib)")
+        f"{companion_command('--install-xlib')} (no root), or {install_command('xlib')}",
+        run=companion_argv("--install-xlib"))
     features = x11_server_features() if xlib and os.environ.get("DISPLAY") else None
     if isinstance(features, str):
-        add(g, need, False, "X server", features)
+        add(g, need, False, "X server", features, "start the companion from your graphical desktop session")
     elif isinstance(features, dict):
         add(g, need, True, "X server", f"connected to {os.environ.get('DISPLAY')}")
-        add(g, need, features["XTEST"], "XTEST extension", "present" if features["XTEST"] else "missing",
-            "the X server must offer XTEST for virtual key presses")
-        add(g, need, features["XInputExtension"], "XInput 2.1", "present" if features["XInputExtension"] else
-            "missing", "clicks and the wheel aren't read while another program holds the mouse", optional=True)
-        add(g, need, features["XFIXES"], "XFIXES extension", "present" if features["XFIXES"] else "missing",
+        add(g, need, bool(features["XTEST"]), "XTEST extension", "present" if features["XTEST"] else "missing",
+            "your X server must offer XTEST for virtual key presses; on Wayland use --backend evdev")
+        add(g, need, bool(features["XInputExtension"]), "XInput 2.1",
+            "present" if features["XInputExtension"] else "missing",
+            "clicks and the wheel aren't read while another program holds the mouse", optional=True)
+        add(g, need, bool(features["XFIXES"]), "XFIXES extension", "present" if features["XFIXES"] else "missing",
             "the cursor can't be hidden during mouse look", optional=True)
+        missing_keys = features["missing_keys"]
+        add(g, need, not missing_keys, "Keyboard layout", "has every game key" if not missing_keys else
+            f"no key for: {', '.join(k.upper() for k in missing_keys)}",
+            "add a layout with Latin letters and digits (such as US) to your keyboard layouts")
+        if session == "wayland" and not in_gamescope_session():
+            checks.append(FileCheck("ok" if features["EWMH"] else "info", "Active window",
+                                    "published by your desktop: focus checks follow the window in front"
+                                    if features["EWMH"] else "not published: focus follows the X keyboard focus",
+                                    g))
     pads = find_deck_pads()
     if pads or is_steamos():
         readable = [p for p in pads if os.access(p, os.R_OK)]
         add(g, False, bool(readable), "Deck trackpad (stick feel)",
             ", ".join(map(str, readable)) if readable else "no readable Steam Deck controller node",
-            "--camera-feel stick falls back to following the mouse")
+            "--camera-feel stick falls back to following the mouse; restart Steam if the node just appeared")
 
     # Wayland worker
     g, need = "Wayland worker", active == "evdev"
     if is_steamos():
         checks.append(FileCheck("info", "Not used here", "SteamOS always uses the X11 helper (no root)", g))
         return checks
+    script = companion_path().parent / WORKER_SCRIPT_NAME
+    install = shlex.join(["sudo", "sh", str(script), "--install"])
     add(g, need, bool(os.environ.get("WAYLAND_DISPLAY")) or session == "wayland", "Wayland session",
-        os.environ.get("WAYLAND_DISPLAY") or session)
+        os.environ.get("WAYLAND_DISPLAY") or session, "only needed on a Wayland desktop; X11 sessions use the "
+        "X11 helper (--backend auto)")
     try:
-        evdev = subprocess.run([WORKER_PYTHON, "-c", "import evdev"], capture_output=True, timeout=15).returncode == 0
+        evdev = subprocess.run([WORKER_PYTHON, "-I", "-c", "import evdev"], capture_output=True,
+                               timeout=15).returncode == 0
     except (OSError, subprocess.SubprocessError):
         evdev = False
     add(g, need, evdev, "python3-evdev", f"importable by {WORKER_PYTHON}" if evdev else f"not importable by "
-        f"{WORKER_PYTHON}", "install your distribution's python3-evdev package (not a user copy)")
+        f"{WORKER_PYTHON}", f"{install_command('evdev')} (the system package; a pip copy isn't used)")
     add(g, need, Path("/dev/uinput").exists(), "/dev/uinput", "present" if Path("/dev/uinput").exists()
-        else "missing", "sudo modprobe uinput (the worker installer sets it to load at boot)")
+        else "missing", "sudo modprobe uinput (the worker installer makes it load at boot)")
     try:
         import grp
         grp.getgrnam("input")
         has_input = True
     except (ImportError, KeyError):
         has_input = False
-    add(g, need, has_input, "input group", "present" if has_input else "missing")
+    add(g, need, has_input, "input group", "present" if has_input else "missing",
+        "your system has no 'input' group; please report your distribution")
     missing_tools = [t for t in ("sudo", "useradd", "runuser", "pgrep", "udevadm", "modprobe") if not find_tool(t)]
     add(g, need, not missing_tools, "Installer tools", "sudo, useradd, runuser, pgrep, udevadm, modprobe found"
-        if not missing_tools else "missing: " + ", ".join(missing_tools))
+        if not missing_tools else "missing: " + ", ".join(missing_tools), install_command("tools"))
     installed = installed_worker_version()
     if is_wayland_worker_installed():
         add(g, need, installed == WORKER_VERSION, "Worker installed",
             f"version {installed or 'unknown'}" + ("" if installed == WORKER_VERSION else
-                                                     f", {WORKER_VERSION} expected"), "--reinstall-worker")
+                                                     f", {WORKER_VERSION} expected"),
+            companion_command("--reinstall-worker"), run=companion_argv("--reinstall-worker"), terminal=True)
     else:
-        add(g, need, False, "Worker installed", "not installed", f"sudo sh {WORKER_SCRIPT_NAME} --install")
+        add(g, need, False, "Worker installed", "not installed", install,
+            run=("sudo", "sh", str(script), "--install") if is_file(script) else (), terminal=True)
     try:
         import pwd
         pwd.getpwnam(WORKER_ACCOUNT)
         account = True
     except (ImportError, KeyError):
         account = False
-    add(g, need, account, "Service account", WORKER_ACCOUNT + ("" if account else " missing"),
-        "created by the worker installer")
+    add(g, need, account, "Service account", WORKER_ACCOUNT + ("" if account else " missing (the installer "
+        "creates it)"), install, run=("sudo", "sh", str(script), "--install") if is_file(script) else (), terminal=True)
     for path, label in ((WORKER_UDEV_RULE, "udev rule"), (WORKER_MODULE_CONF, "uinput at boot")):
-        add(g, need, is_file(path), label, str(path) if is_file(path) else f"{path} missing",
-            "created by the worker installer")
+        add(g, need, is_file(path), label, str(path) if is_file(path) else f"{path} missing (the installer "
+            "creates it)", install, run=("sudo", "sh", str(script), "--install") if is_file(script) else (),
+            terminal=True)
     if is_wayland_worker_installed():
         passwordless = can_run_worker_passwordless()
         checks.append(FileCheck("ok" if passwordless else "info", "Passwordless start",
-                                "set up" if passwordless else
-                                f"not set up: you type your password at launch (optional: sudo sh "
-                                f"{WORKER_SCRIPT_NAME} --install-passwordless)", g))
+                                "set up" if passwordless else "not set up: you type your password at launch", g,
+                                "" if passwordless else
+                                f"optional: {shlex.join(['sudo', 'sh', str(script), '--install-passwordless'])}",
+                                () if passwordless else ("sudo", "sh", str(script), "--install-passwordless"),
+                                True))
+    # Leftovers from instructions before the isolated worker: more access than the worker needs.
+    if "input" in user_groups():
+        checks.append(FileCheck("warn", "Your input group", "your user is in the 'input' group, which lets every "
+                                "program you run read all keyboards; the worker doesn't need it", g,
+                                "if you added it only for this toolkit: sudo gpasswd -d \"$USER\" input "
+                                "(then log out and back in)"))
+    if LEGACY_SUDOERS.exists():
+        checks.append(FileCheck("warn", "Old sudoers rule", f"{LEGACY_SUDOERS} from an older release allows "
+                                "more than the worker needs", g, f"{install} removes it", (), True))
+    for rule in LEGACY_UDEV_RULES:
+        if rule.exists():
+            checks.append(FileCheck("warn", "Old udev rule", f"{rule} from older instructions opens /dev/uinput "
+                                    "more widely than needed", g, f"if made only for this toolkit: sudo rm "
+                                    f"{shlex.quote(str(rule))} && sudo udevadm control --reload"))
     return checks
 
 
 CHECK_MARKS = {"ok": "OK  ", "warn": "WARN", "error": "FAIL", "info": "--  ", "missing": "MISS"}
+
+
+def suggested_fixes(checks: list[FileCheck]) -> list[str]:
+    """The fixes for the problems found, in order, each once."""
+    return list(dict.fromkeys(c.fix for c in checks if c.status in PROBLEM_STATUSES and c.fix))
+
+
+def print_check_report(checks: list[FileCheck]) -> None:
+    width = max(len(c.item) for c in checks)
+    print("File and system check (read only; nothing is changed):")
+    for group in CHECK_GROUPS:
+        members = [c for c in checks if c.group == group]
+        if not members:
+            continue
+        print(f"\n{group}:")
+        for check in members:
+            print(f"  [{CHECK_MARKS[check.status]}] {check.item:<{width}}  {check.detail}")
+            if check.fix and (check.status in PROBLEM_STATUSES
+                              or (check.status == "info" and not check.fix.startswith("optional"))):
+                print(f"  {'':6} {'':<{width}}  {'Fix' if check.status in PROBLEM_STATUSES else 'Tip'}: {check.fix}")
+    errors = sum(c.status == "error" for c in checks)
+    warnings = sum(c.status == "warn" for c in checks)
+    missing = sum(c.status == "missing" for c in checks)
+    print(f"\n{errors} problem(s), {warnings} warning(s)."
+          + (f" MISS: needed only by the other input backend ({missing}), not a problem here." if missing else ""))
+    fixes = suggested_fixes(checks)
+    if fixes:
+        print("\nSuggested fixes, in order:")
+        for n, fix in enumerate(fixes, 1):
+            print(f"  {n}. {fix}")
 
 
 def resolve_paths_quietly(args: argparse.Namespace) -> tuple[Settings, Runner | None, Path, Path]:
@@ -2830,18 +3202,8 @@ def resolve_paths_quietly(args: argparse.Namespace) -> tuple[Settings, Runner | 
 def handle_check_files(args: argparse.Namespace) -> int:
     settings, runner, prefix, install = resolve_paths_quietly(args)
     checks = file_report(prefix, install, runner, settings.steam_path, settings.backend)
-    width = max(len(c.item) for c in checks)
-    print("File and system check (read only; nothing is changed):")
-    for group in CHECK_GROUPS:
-        print(f"\n{group}:")
-        for check in (c for c in checks if c.group == group):
-            print(f"  [{CHECK_MARKS[check.status]}] {check.item:<{width}}  {check.detail}")
-    errors = sum(c.status == "error" for c in checks)
-    warnings = sum(c.status == "warn" for c in checks)
-    missing = sum(c.status == "missing" for c in checks)
-    print(f"\n{errors} problem(s), {warnings} warning(s)."
-          + (f" MISS: needed only by the other input backend ({missing}), not a problem here." if missing else ""))
-    return 1 if errors else 0
+    print_check_report(checks)
+    return 1 if any(c.status == "error" for c in checks) else 0
 
 
 def setup_help(runner: Runner | None, prefix: Path, compat_data_dir: Path, install: Path) -> None:
@@ -3094,6 +3456,32 @@ def window_pid(disp, win) -> int | None:
     return None
 
 
+def _innermost_pid(pid: int) -> int | None:
+    """The process's PID inside its own PID namespace (NSpid's last entry), when that differs."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("NSpid:"):
+                ids = line.split()[1:]
+                return int(ids[-1]) if len(ids) > 1 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_window_pid_cache: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
+
+
+def game_window_pids(game_pids: set[int]) -> frozenset[int]:
+    """The PIDs a game window may name: the game processes' own PIDs, plus their PIDs inside a
+    container's PID namespace (Wine there writes those into _NET_WM_PID)."""
+    global _window_pid_cache
+    key = frozenset(game_pids)
+    if _window_pid_cache[0] != key:
+        inner = {p for p in map(_innermost_pid, key) if p is not None}
+        _window_pid_cache = (key, key | inner)
+    return _window_pid_cache[1]
+
+
 def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
     """True only for a window of our game client in the selected prefix (fails closed).
 
@@ -3110,7 +3498,7 @@ def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
         return False
     pid = window_pid(disp, win)
     if pid is not None:
-        if pid in game_pids:
+        if pid in game_window_pids(game_pids):
             return True
         if Path(f"/proc/{pid}").exists():
             return False
@@ -4217,8 +4605,8 @@ an installed input worker on Wayland (wayland-worker.sh). On a Steam Deck
 (SteamOS, Desktop or Gaming Mode) it always uses X11 through XWayland: no root.
 
 With no options it finds your runner and prefix (asking if there are several),
-offers to save them, checks the installation, starts the launcher, and runs the
-input helper until the game's prefix closes.
+checks the installation, offers to save what it found, starts the launcher, and
+runs the input helper until the game's prefix closes.
 
 Settings are remembered: the controls, runner and prefix options you give
 (--sensitivity, --block-real-keys, --wine-prefix, ...) are saved to config.json
@@ -4232,11 +4620,12 @@ In game (defaults; see --show-bindings and --bind to change them):
   Shift+F9 / Ctrl+F9  scroll faster / slower (saved)
   left / right / middle mouse button   Circle (X) / Cross (Z) / Square (F)
   Tab / Space         Triangle (M) / Cross (Z)
+  L1-R3 are the game's own Q/E (L1/R1), 1/2 (L2/R2) and C/V (L3/R3); bind them with --bind l1=...
 """
 
 HELP_EPILOG = """\
 examples:
-  %(prog)s                                        first run: detect, offer to save, launch
+  %(prog)s                                        first run: detect, check, offer to save, launch
   %(prog)s --runner proton --save-defaults        use (and remember) a Proton build
   %(prog)s --wine-prefix ~/.proton-refragmented --check-only
   %(prog)s --sensitivity 1.5 --scroll-zoom --scroll-step 1.25
@@ -4304,8 +4693,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help=f"Keep a log of each run in {WRAPPER_LOG.parent}/ (the newest {LOGS_KEPT}: "
                                f"{WRAPPER_LOG.name}, .1 and .2), also when started from a terminal (default on)")
     controls.add_argument("--title", default=None, metavar="TEXT",
-                          help=f"Also treat windows whose title contains TEXT as the game. Normally not "
-                               f"needed: the window is found from {' or '.join(GAME_EXES)}")
+                          help=f"Also treat windows whose title contains TEXT as the game, while the game runs "
+                               f"(never a window of another program). Normally not needed: the window is found "
+                               f"from {' or '.join(GAME_EXES)}")
     controls.add_argument("--backend", choices=("auto", "x11", "evdev"), default=None,
                           help="Input backend: auto follows your session (default), x11 uses X11/XTEST, "
                                "evdev uses the Wayland input worker. auto is x11 on SteamOS and in gamescope")
@@ -4332,7 +4722,8 @@ def build_parser() -> argparse.ArgumentParser:
         "saved defaults", f"Stored in {CONFIG_PATH}.")
     defaults.add_argument("--save-defaults", "--save-config", dest="save_defaults", action="store_true",
                           help="Save everything now, including detected values you didn't type "
-                               "(runner, prefix, backend, controls), then continue")
+                               "(runner, prefix, backend, controls), once the installation check passes; "
+                               "ignored with --check-only")
     defaults.add_argument("--show-defaults", action="store_true", help="Print the saved defaults and exit")
     defaults.add_argument("--save-only", action="store_true",
                           help="Remember the controls, runner and prefix options given with it, then exit "
@@ -4343,7 +4734,7 @@ def build_parser() -> argparse.ArgumentParser:
     keys_group = p.add_argument_group(
         "key bindings",
         "Move the helper's controls to other keys or mouse buttons. Actions: capture (mouse look), "
-        "scroll_mode, circle, cross, square, triangle. Keys the game uses can't be bound.")
+        f"{', '.join(a for a in ACTIONS if a != 'capture')}. Keys the game uses can't be bound.")
     keys_group.add_argument("--bind", action="append", metavar="ACTION=INPUT[,INPUT...]",
                             help="Set the inputs for one action, save, and exit. Repeatable; 'none' unbinds "
                                  "a game button. Example: --bind triangle=r,mouse_back")
@@ -4358,7 +4749,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-launch", action="store_true",
                      help="Don't start the launcher; only run the input helper (skips the installation check)")
     run.add_argument("--check-only", action="store_true",
-                     help="Check the installation and runner, print setup commands if needed, then exit")
+                     help="Check the installation and runner, print setup commands if needed, then exit; "
+                          "never changes config.json")
     run.add_argument("--no-auto-exit", action="store_true",
                      help="Keep the helper running after the game's Wine/Proton prefix closes")
 
@@ -4385,8 +4777,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Install python-xlib for your user only, without root (for SteamOS or systems "
                             "without the package); downloads it from PyPI")
     tools.add_argument("--cleanup", action="store_true",
-                       help="After confirmation, uninstall the worker and remove config.json and all shortcuts. "
-                            "Your prefix and game files are kept")
+                       help="After confirmation, uninstall the worker and remove config.json, logs, key probe results "
+                            "and all shortcuts, then list anything left behind. Your prefix and game files are kept")
     tools.add_argument("--yes", action="store_true",
                        help="With --cleanup, confirm in advance instead of asking (for scripts and the GUI)")
     tools.add_argument("--probe-keys", nargs="?", const="ask", choices=PROBE_MODES, default=None,
@@ -4395,7 +4787,8 @@ def build_parser() -> argparse.ArgumentParser:
                             "the focused game window, X11/XWayland), results, reset")
     tools.add_argument("--check-files", action="store_true",
                        help="Check every file the toolkit uses or creates (settings, game, shortcuts, worker, "
-                            "python-xlib, logs) and report; changes nothing. Exit status 1 if something is wrong")
+                            "python-xlib, logs, X11 and Wayland needs) and suggest a fix for each problem; changes "
+                            "nothing. Exit status 1 if something is wrong")
     return p
 
 
