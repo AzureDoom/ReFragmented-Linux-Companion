@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import contextlib
+import io
 import dataclasses
 import json
 import math
@@ -12,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -1759,6 +1761,10 @@ def start_launcher(ctx: GameContext) -> subprocess.Popen | None:
     except OSError as exc:
         fail(f"Unable to start {runner.name}: {exc}")
     print(f"Launcher started via {runner.name} (PID {proc.pid}).", flush=True)
+    if runner.kind == "proton":
+        print("Note: Proton may print 'Error while copying ... amdxcffx64.dll' (an optional AMD FSR 4 "
+              "file it couldn't find) and 'ntsync: up and running'. Both are harmless for this game.",
+              flush=True)
     if ctx.auto_exit:
         threading.Thread(target=watch_wine, args=(ctx, env, proc), daemon=True).start()
     return proc
@@ -1874,6 +1880,26 @@ def import_xlib():
     return X, XK, display, xtest
 
 
+XAUTH_NOISE = "Xlib.xauth: warning, no xauthority details available"
+
+
+def open_display(display_module):
+    """Connect to X11, hiding python-xlib's harmless 'no xauthority details' notice.
+
+    XWayland and many X servers accept local connections without an Xauthority cookie, and
+    python-xlib prints that notice even when the connection then works. If authorization is
+    really needed, the connection fails with its own error, which is not hidden.
+    """
+    captured = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(captured):
+            return display_module.Display()
+    finally:
+        for line in captured.getvalue().splitlines():
+            if line.strip() and line.strip() != XAUTH_NOISE:
+                print(line, flush=True)
+
+
 class CameraTapper:
     """Turns one camera axis's pending movement into key taps (see CAMERA_TAP_HALF)."""
 
@@ -1907,7 +1933,7 @@ class CameraTapper:
 def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     X, XK, display, xtest = import_xlib()
     try:
-        d = display.Display()
+        d = open_display(display)
     except Exception as exc:  # Xlib raises several unrelated exception types here
         fail(
             f"Cannot connect to X11: {exc}. Run from your graphical desktop "
@@ -2049,8 +2075,12 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
           "Ctrl+C here exits.", flush=True)
     if settings.block_real_keys != "off":
         print(block_message(settings.block_real_keys), flush=True)
+    # Ctrl+C sets a flag instead of interrupting an X request halfway, which would leave the
+    # connection unusable for the cleanup below (releasing keys, grabs and the pointer).
+    stop_requested = threading.Event()
+    previous_sigint = signal.signal(signal.SIGINT, lambda *_: stop_requested.set())
     try:
-        while True:
+        while not stop_requested.is_set():
             if ctx.exited.is_set():
                 print("Wine/Proton prefix closed. Exiting helper.", flush=True)
                 break
@@ -2119,6 +2149,8 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                     retry_until = 0.0
                     print("Pointer grab failed:", result, flush=True)
                     print("Mouse look: False", flush=True)
+                    print("Hint: another program may be holding the mouse (a screenshot tool, an open menu, "
+                          "or a drag). Close it and press the capture key again.", flush=True)
             if retry_until and now >= retry_until:
                 retry_until = 0.0
                 print("Mouse look: False (capture timed out)", flush=True)
@@ -2175,6 +2207,7 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGINT, previous_sigint)
         release()
         set_block(None)
         d.ungrab_pointer(X.CurrentTime)
@@ -2183,6 +2216,18 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
 
 
 # --- Wayland (evdev worker) backend ---
+
+# Worker messages that get a one-time hint, with what usually fixes them.
+WORKER_HINTS = (
+    ("(missing keyboard or mouse)",
+     "the worker found no separate keyboard or relative mouse. Check that both are plugged in; a device "
+     "that reports keyboard and mouse on one node isn't used as the keyboard."),
+    ("(mouse grab failed)",
+     "another program has exclusive use of the mouse (for example a remapper such as input-remapper "
+     "or a running game streaming tool). Close it and press the capture key again."),
+    ("(game window not focused)",
+     "click the game window first; the launcher window doesn't count."),
+)
 
 
 def ensure_wayland_worker_installed(interactive: bool) -> None:
@@ -2265,7 +2310,7 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
     if os.environ.get("DISPLAY"):
         _, _, display, _ = import_xlib()
         try:
-            x11_disp = display.Display()
+            x11_disp = open_display(display)
         except Exception:
             x11_disp = None
     if x11_disp is None:
@@ -2289,6 +2334,8 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
 
     assert worker.stdin is not None and worker.stdout is not None
 
+    hinted: set[str] = set()
+
     def drain_worker() -> None:
         try:
             for line in iter(worker.stdout.readline, b""):
@@ -2302,6 +2349,10 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
                         save_scroll_step(step)
                     continue
                 print(text, flush=True)
+                for pattern, hint in WORKER_HINTS:
+                    if pattern in text and pattern not in hinted:
+                        hinted.add(pattern)
+                        print(f"Hint: {hint}", flush=True)
         except (OSError, ValueError):
             pass
 
@@ -2318,7 +2369,9 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
                 break
             print(line.decode(errors="replace").rstrip(), flush=True)
         else:
-            fail("Wayland input worker did not initialize. Check the authorization and setup above.")
+            fail("Wayland input worker did not initialize. Check the messages above: 'a password is "
+                 "required' or 'not allowed' means sudo refused (run --reinstall-worker), and "
+                 "'No module named evdev' means python3-evdev is missing.")
         threading.Thread(target=drain_worker, daemon=True).start()
         os.set_blocking(worker.stdin.fileno(), False)
         if not send(b"FOCUS:0\n"):
@@ -2346,7 +2399,11 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
             focused = bool(game_pids) and active_game_window(x11_disp, game_pids, settings.title)
             state = (focused, frozenset(game_pids))
             if state != last_state:
-                print(f"Game window focused: {focused} (PIDs: {sorted(game_pids)})", flush=True)
+                if game_pids:
+                    print(f"Game window focused: {focused} (PIDs: {sorted(game_pids)})", flush=True)
+                else:
+                    print("Waiting for the game (Re-Fragment.exe) to start; mouse look is available once "
+                          "its window has focus.", flush=True)
                 last_state = state
             # Doubles as the heartbeat: the worker releases everything after 10 s of silence.
             if not send(b"FOCUS:1\n" if focused else b"FOCUS:0\n"):
@@ -2392,75 +2449,135 @@ def positive_float(upper: float):
     return parse
 
 
+HELP_DESCRIPTION = """\
+Companion for .hack//Re-Fragment on Linux: sets up and starts the game under Wine,
+Proton or Proton-GE, and adds mouse look and mouse buttons. Uses X11 directly, or
+an installed input worker on Wayland (wayland-worker.sh).
+
+With no options it finds your runner and prefix (asking if there are several),
+offers to save them, checks the installation, starts the launcher, and runs the
+input helper until the game's prefix closes. Values you saved with
+--save-defaults are used unless you give an option to override them.
+
+In game (defaults; see --show-bindings and --bind to change them):
+  F8                  mouse look on/off (mouse moves the camera through I/J/K/L)
+  F9                  scroll zoom on/off (scroll wheel moves I/K)
+  Shift+F9 / Ctrl+F9  scroll faster / slower (saved)
+  left / right / middle mouse button   Circle (X) / Cross (Z) / Square (F)
+  Tab / Space         Triangle (M) / Cross (Z)
+"""
+
+HELP_EPILOG = """\
+examples:
+  %(prog)s                                        first run: detect, offer to save, launch
+  %(prog)s --runner proton --save-defaults        use (and remember) a Proton build
+  %(prog)s --wine-prefix ~/.proton-refragmented --check-only
+  %(prog)s --sensitivity 1.5 --scroll-zoom --scroll-step 1.25
+  %(prog)s --block-real-keys mouselook --save-defaults
+  %(prog)s --bind triangle=q,mouse_back           Triangle on Q and the back side button
+  %(prog)s --reset-bindings                       all controls back to the defaults
+  %(prog)s --create-shortcuts --desktop-icon      menu entry, desktop icon, Steam shortcut
+  %(prog)s --no-launch --backend x11              helper only, game started some other way
+
+files:
+  ~/.config/refragmented-linux/config.json        saved defaults and key bindings
+  ~/.local/share/refragmented-linux/              launcher wrapper used by shortcuts
+
+exit status: 0 on success, 1 if the installation check fails, 2 on errors,
+130 when cancelled with Ctrl+C. The README's Troubleshooting section explains
+the messages you may see from the helper, Wine, and Proton.
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
-    controls = p.add_argument_group("controls")
-    controls.add_argument("--sensitivity", type=positive_float(MAX_SENSITIVITY), default=None,
-                          help=f"Mouse-look sensitivity (default {DEFAULT_SENSITIVITY:g})")
+    p = argparse.ArgumentParser(description=HELP_DESCRIPTION, epilog=HELP_EPILOG,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    controls = p.add_argument_group(
+        "controls", "How the mouse and keys behave in game. Each overrides the saved default for this run.")
+    controls.add_argument("--sensitivity", type=positive_float(MAX_SENSITIVITY), default=None, metavar="FLOAT",
+                          help=f"Mouse-look sensitivity, above 0 and at most {MAX_SENSITIVITY:g} "
+                               f"(default {DEFAULT_SENSITIVITY:g})")
     controls.add_argument("--invert-y", action=argparse.BooleanOptionalAction, default=None,
-                          help="Invert vertical camera movement and scroll zoom direction")
+                          help="Invert vertical camera movement and the scroll wheel direction")
     controls.add_argument("--scroll-zoom", action=argparse.BooleanOptionalAction, default=None,
-                          help="Map the vertical camera keys (I/K) to the scroll wheel instead of "
-                               "vertical mouse movement; F9 toggles it in game")
-    controls.add_argument("--scroll-step", type=positive_float(MAX_SCROLL_STEP), default=None,
-                          help="Scroll speed relative to mouse sensitivity: 1.0 matches the mouse, 2.0 is twice "
-                               f"as fast (default {DEFAULT_SCROLL_STEP:g}); Shift+F9 / Ctrl+F9 change it in game")
-    controls.add_argument("--title", default=None,
-                          help="Optional window title substring; the game window is found from "
-                               f"{GAME_EXE} automatically")
+                          help="Start with I/K on the scroll wheel instead of vertical mouse movement "
+                               "(F9 switches in game)")
+    controls.add_argument("--scroll-step", type=positive_float(MAX_SCROLL_STEP), default=None, metavar="FLOAT",
+                          help="Scroll speed relative to the mouse: 1.0 matches it, 2.0 is twice as fast, "
+                               f"at most {MAX_SCROLL_STEP:g} (default {DEFAULT_SCROLL_STEP:g}). "
+                               "Shift+F9 / Ctrl+F9 change it in game")
     controls.add_argument("--block-real-keys", choices=BLOCK_MODES, default=None,
-                          help="Stop your real I/J/K/L/X/Z/F/M presses from reaching the game while the "
-                               "helper's own presses still work: during mouse look only, or always while "
-                               "the game has focus (default off)")
+                          help="Stop your real I/J/K/L/X/Z/F/M presses from reaching the game; the helper's "
+                               "own presses still work. mouselook: only while mouse look is on (chat still "
+                               "works with it off); always: whenever the game has focus (default off)")
+    controls.add_argument("--title", default=None, metavar="TEXT",
+                          help=f"Also treat windows whose title contains TEXT as the game. Normally not "
+                               f"needed: the window is found from {GAME_EXE}")
     controls.add_argument("--backend", choices=("auto", "x11", "evdev"), default=None,
-                          help="Input backend to use (default: auto-detect graphical session)")
+                          help="Input backend: auto follows your session (default), x11 uses X11/XTEST, "
+                               "evdev uses the Wayland input worker")
 
-    game = p.add_argument_group("runner and prefix")
-    game.add_argument("--runner", default=None,
-                      help="auto, wine, proton, a runner name from --list-runners, or a path to wine/proton")
-    game.add_argument("--proton-path", type=Path, default=None,
-                      help="Proton or Proton-GE build to use (its folder or its proton script)")
-    game.add_argument("--steam-path", type=Path, default=None,
-                      help="Steam client folder for Proton (STEAM_COMPAT_CLIENT_INSTALL_PATH) and discovery")
-    game.add_argument("--wine-prefix", type=Path, default=None, help="Select a Wine or Proton prefix")
-    game.add_argument("--install-dir", type=Path, default=None, help="Override the game installation directory")
-    game.add_argument("--list-runners", action="store_true", help="List detected Wine and Proton runners and exit")
+    game = p.add_argument_group(
+        "runner and prefix", "Which Wine or Proton build runs the game, and where it is installed.")
+    game.add_argument("--runner", default=None, metavar="SPEC",
+                      help="auto, wine, proton, a name from --list-runners (e.g. GE-Proton9-27), or a path "
+                           "to a wine binary, proton script or runner folder. wine/proton prefer your saved "
+                           "build of that kind")
+    game.add_argument("--proton-path", type=Path, default=None, metavar="PATH",
+                      help="A Proton or Proton-GE build folder or its proton script (not with --runner)")
+    game.add_argument("--steam-path", type=Path, default=None, metavar="PATH",
+                      help="Steam client folder, if Steam isn't in a standard location")
+    game.add_argument("--wine-prefix", type=Path, default=None, metavar="PATH",
+                      help="Wine prefix, or Proton compatdata folder (or its pfx folder)")
+    game.add_argument("--install-dir", type=Path, default=None, metavar="PATH",
+                      help="Game folder inside the prefix's drive_c (default drive_c/Games/Re-Fragmented)")
+    game.add_argument("--list-runners", action="store_true",
+                      help="List every detected Wine, Proton, Lutris, Bottles and Heroic runner, then exit")
 
-    defaults = p.add_argument_group("saved defaults")
+    defaults = p.add_argument_group(
+        "saved defaults", f"Stored in {CONFIG_PATH}.")
     defaults.add_argument("--save-defaults", "--save-config", dest="save_defaults", action="store_true",
-                          help="Save the resolved runner, prefix, backend and control settings as defaults")
-    defaults.add_argument("--show-defaults", action="store_true", help="Print saved defaults and exit")
-    defaults.add_argument("--clear-defaults", action="store_true", help="Delete saved defaults and exit")
+                          help="Save the resolved runner, prefix, backend and control settings as defaults, "
+                               "then continue")
+    defaults.add_argument("--show-defaults", action="store_true", help="Print the saved defaults and exit")
+    defaults.add_argument("--clear-defaults", action="store_true",
+                          help="Forget the saved defaults (key bindings are kept) and exit")
 
-    keys_group = p.add_argument_group("key bindings")
+    keys_group = p.add_argument_group(
+        "key bindings",
+        "Move the helper's controls to other keys or mouse buttons. Actions: capture (mouse look), "
+        "scroll_mode, circle, cross, square, triangle. Keys the game uses can't be bound.")
     keys_group.add_argument("--bind", action="append", metavar="ACTION=INPUT[,INPUT...]",
-                            help="Rebind an action (capture, scroll_mode, circle, cross, square, triangle) "
-                                 "to other keys or mouse buttons, save it, and exit. Repeatable")
+                            help="Set the inputs for one action, save, and exit. Repeatable; 'none' unbinds "
+                                 "a face button. Example: --bind triangle=q,mouse_back")
     keys_group.add_argument("--reset-bindings", nargs="*", metavar="ACTION", default=None,
-                            help="Reset the given actions, or all of them, to the default keys, save, and exit")
+                            help="Put the named actions, or all of them, back to the defaults, then exit")
     keys_group.add_argument("--show-bindings", action="store_true",
-                            help="Show current bindings, reserved keys, and available inputs, then exit")
+                            help="Show the bindings, blocked keys and every available input, then exit")
 
-    run = p.add_argument_group("launch")
+    run = p.add_argument_group("launch", "What happens when the companion runs.")
     run.add_argument("--non-interactive", action="store_true",
                      help="Never prompt: pick the first detected runner/prefix and skip the save prompt")
-    run.add_argument("--no-launch", action="store_true", help="Only run the mouse helper")
+    run.add_argument("--no-launch", action="store_true",
+                     help="Don't start the launcher; only run the input helper (skips the installation check)")
     run.add_argument("--check-only", action="store_true",
-                     help="Check installation without launching or opening display/input")
-    run.add_argument("--no-auto-exit", action="store_true", help="Keep running after the Wine/Proton prefix exits")
+                     help="Check the installation and runner, print setup commands if needed, then exit")
+    run.add_argument("--no-auto-exit", action="store_true",
+                     help="Keep the helper running after the game's Wine/Proton prefix closes")
 
-    tools = p.add_argument_group("shortcuts and maintenance")
+    tools = p.add_argument_group("shortcuts and maintenance", "Each of these does its job and exits.")
     tools.add_argument("--create-shortcuts", action="store_true",
-                       help="Create a .desktop application entry and Steam non-Steam game shortcut, then exit")
+                       help="Create an application menu entry, a launcher wrapper and a Steam non-Steam game "
+                            "shortcut. Launch options given with it are built into the wrapper")
     tools.add_argument("--desktop-icon", action="store_true",
-                       help="Also copy the .desktop shortcut to ~/Desktop when using --create-shortcuts")
+                       help="With --create-shortcuts, also put an icon in ~/Desktop")
     tools.add_argument("--remove-shortcuts", action="store_true",
-                       help="Remove created .desktop files, launcher wrapper, and Steam shortcuts, then exit")
+                       help="Remove the menu entries, launcher wrapper and Steam shortcut")
     tools.add_argument("--reinstall-worker", action="store_true",
-                       help=f"Run 'sudo sh {WORKER_SCRIPT_NAME} --reinstall' from this script's folder, then exit")
+                       help=f"Reinstall the Wayland input worker (runs 'sudo sh {WORKER_SCRIPT_NAME} --reinstall')")
     tools.add_argument("--cleanup", action="store_true",
-                       help="Prompt for confirmation, uninstall the Wayland worker, and remove config.json "
-                            "and all created shortcuts")
+                       help="After confirmation, uninstall the worker and remove config.json and all shortcuts. "
+                            "Your prefix and game files are kept")
     return p
 
 

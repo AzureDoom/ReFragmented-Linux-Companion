@@ -2,6 +2,24 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.5] - clearer messages, help, and test docs
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4.
+
+### Added
+- **Troubleshooting table** in the README listing the messages people see most (from the helper, Wine, and Proton), what each one means, and what to do about it.
+- **Hints in the tool:**
+  - When starting Proton, a note that `Error while copying ... amdxcffx64.dll` (an optional AMD FSR 4 file) and `ntsync: up and running` are harmless.
+  - On Wayland, `Waiting for the game (Re-Fragment.exe) to start ...` instead of `Game window focused: False (PIDs: [])` while only the launcher is open.
+  - One-time `Hint:` lines for the worker's `missing keyboard or mouse`, `mouse grab failed` and `game window not focused` messages, and for X11 pointer grab failures.
+  - A more specific message when the Wayland worker fails to start (sudo refused, or python3-evdev missing).
+- **Detailed `--help`:** an overview, the in-game keys, a description for each option group, examples, the files used, and the exit codes.
+- **`tests/README.md`** explains what each test script checks, what it needs, and how to run it. Every test script now has `--help`, finds the toolkit next to the `tests/` folder by default, and sets up its own throwaway home folder, so `python3 tests/test_companion.py` is all it takes.
+
+### Fixed
+- The harmless `Xlib.xauth: warning, no xauthority details available` notice is no longer printed. It's only hidden when the connection works; a real authorization problem still reports an error.
+- X11: pressing Ctrl+C could interrupt the helper in the middle of an X request, so it hung instead of exiting. Ctrl+C now finishes the current step, then releases keys, key grabs and the mouse, and exits. Found by the new `--block-real-keys` X11 test.
+
 ## [Patch 4.4] - real-key blocking
 
 **Wayland users:** this release uses worker version 4.4. Run `python3 refragmented-linux.py --reinstall-worker` once; the companion offers it at launch.

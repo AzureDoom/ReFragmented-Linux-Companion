@@ -16,7 +16,7 @@ It never modifies the game's files, and it does not distribute the game or its a
 - [Wayland input worker](#wayland-input-worker)
 - [Command-line options](#command-line-options)
 - [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
+- [Contributing](#contributing) and [tests](tests/README.md)
 
 ## Features
 
@@ -340,7 +340,7 @@ Then reinstall the worker and log out of every session (or reboot), because runn
 | `--reinstall-worker` | Run `sudo sh wayland-worker.sh --reinstall`, then exit | |
 | `--cleanup` | After confirmation, uninstall the worker and remove `config.json` and all shortcuts | |
 
-Only one of the options that "exit" can be used at a time (`--bind` itself can be repeated). Run `python3 refragmented-linux.py --help` for the full list.
+Only one of the options that "exit" can be used at a time (`--bind` itself can be repeated). `python3 refragmented-linux.py --help` shows every option by group, the in-game keys, examples, and the exit codes.
 
 ### `wayland-worker.sh`
 
@@ -356,6 +356,33 @@ Run with `sudo sh wayland-worker.sh OPTION`; without an option it prints its hel
 | `--help` | Show usage |
 
 ## Troubleshooting
+
+### Messages you may see
+
+Wine and Proton print a lot to the terminal, and most of it is harmless. These are the messages people ask about most often:
+
+| Message | Meaning | What to do |
+| --- | --- | --- |
+| `Xlib.xauth: warning, no xauthority details available` | Python Xlib found no X authorization cookie. XWayland and most local X servers accept the connection anyway. | Nothing. The companion now hides it; if the connection really needs a cookie, you get a clear "Cannot connect" error instead. |
+| `Proton: Error while copying to ".../system32/amdxcffx64.dll": No such file or directory` | Newer Proton versions try to copy an optional AMD FSR 4 upgrade file that isn't on your system. The game doesn't use FSR 4. | Nothing. The companion prints a note about it when it starts Proton. |
+| `ntsync: up and running.` | Proton is using the kernel's fast Windows-style synchronization. | Nothing; it's good news. |
+| `Waiting for the game (Re-Fragment.exe) to start` | Shown on Wayland while only the launcher is open. | Click Play in the launcher. Mouse look works once the game window has focus. |
+| `Game window focused: False` | The game is running but another window has focus. | Click the game window. |
+| `fixme:...` or `err:...` lines from Wine | Wine noting things it doesn't fully implement. | Usually nothing. Look only if the launcher or game actually fails. |
+| `CoGetContextToken apartment not initialised` | Usually a side effect of another launcher error. | Check the launcher's own dialog and the rest of the output first. |
+| `mscoree.dll not found`, or the launcher closes at once | .NET Framework is missing from the prefix. | Install .NET 4.8; see [The launcher doesn't open](#the-launcher-doesnt-open-under-wine-net-or-wine-mono-errors). |
+| `Cannot check the patcher update service` | The launcher can't reach the update server. | Check your internet connection, then click Play again. |
+| `The installed Wayland worker is version ...` | You updated the companion but not the worker. | Accept the offered reinstall, or run `python3 refragmented-linux.py --reinstall-worker`. |
+| `Wayland input worker did not initialize` | sudo refused the worker, or it couldn't start. | `a password is required` or `not allowed`: run `--reinstall-worker`. `No module named evdev`: install `python3-evdev`. |
+| `Mouse look: False (missing keyboard or mouse)` | The worker found no separate keyboard or relative mouse. | Check both are plugged in. A device that is keyboard and mouse in one isn't used as the keyboard. |
+| `Mouse look: False (mouse grab failed)` or `Pointer grab failed` | Another program has the mouse, such as a screenshot tool, an open menu, or an input remapper. | Close it and press the capture key again. |
+| `Mouse look: False (game window lost focus)` | You switched windows, so the helper released the mouse. | Click the game and turn mouse look on again. |
+| `Mouse look: False (capture timed out)` (X11) | Another program held the pointer for three seconds. | Close it and try again. |
+| `the keyboard layout has no key for '...'` | A bound key doesn't exist in your keyboard layout. | Bind another key with `--bind`, or `--reset-bindings`. |
+| `Steam is running and may overwrite shortcuts.vdf` | Steam rewrites its shortcut file when it exits. | Close Steam and run `--create-shortcuts` again. |
+| `Linked directory: ...` / `Missing required file: ...` | The installation check failed. | Follow the setup commands it prints, and see [First-time runner setup](#first-time-runner-setup). |
+
+The companion adds a `Hint:` line under its own messages when there's a likely fix.
 
 ### `No module named 'Xlib'`
 
@@ -376,10 +403,6 @@ The launcher needs .NET Framework 4.8. Install it into the same prefix, then run
 ```bash
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 ```
-
-### Wine logs `CoGetContextToken apartment not initialised`
-
-This message is usually a side effect of another launcher error. Check the launcher's own dialog and the rest of the output first.
 
 ### Mouse look doesn't turn on
 
@@ -404,12 +427,12 @@ Test the launcher on its own in the same prefix, using the commands the companio
 
 Bug reports and improvements are welcome. Please include your distribution, Wine/Proton version, session type (X11 or Wayland), Python version, and the relevant terminal output, with personal paths removed.
 
-The tests in `tests/` never touch your real configuration or Steam files:
+The tests in `tests/` never touch your real configuration, shortcuts, or Steam files. [tests/README.md](tests/README.md) explains what each one checks, and every script has `--help`.
 
 ```bash
-HOME="$(mktemp -d)" python3 tests/test_companion.py refragmented-linux.py
-python3 tests/test_worker.py wayland-worker.sh refragmented-linux.py   # needs python3-evdev; uses fake devices
-DISPLAY=:1 python3 tests/test_x11.py refragmented-linux.py              # needs an X server, such as Xvfb :1
+python3 tests/test_companion.py                  # companion logic and command line
+python3 tests/test_worker.py                     # the Wayland worker, with fake devices (needs python3-evdev)
+DISPLAY=:1 python3 tests/test_x11.py             # X11 backend (needs an X server, such as Xvfb :1)
 ```
 
 ## Disclaimer
