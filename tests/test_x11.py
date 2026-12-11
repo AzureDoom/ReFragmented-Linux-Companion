@@ -1,7 +1,35 @@
-"""Window detection and X11 backend smoke test under Xvfb."""
-import importlib.util, os, signal, subprocess, sys, time
+#!/usr/bin/env python3
+"""X11 tests for refragmented-linux.py, run against a real X server (Xvfb is ideal).
+
+Checks game window detection (by WM_CLASS, by _NET_WM_PID, by --title, the launcher window
+being ignored, the EWMH active window), that the X11 backend starts and exits cleanly on
+Ctrl+C, and --block-real-keys: with a test window that records the keys it receives, real
+I/L presses are blocked while Q gets through, the helper's own camera presses still arrive,
+'mouselook' mode blocks only while mouse look is on, and everything is back to normal after
+the helper exits.
+
+Needs python3-xlib and an X server with XTEST in $DISPLAY. It creates its own windows and
+sends fake key and mouse events there, so use a separate server, for example:
+    Xvfb :1 -screen 0 1280x800x24 &
+    DISPLAY=:1 python3 tests/test_x11.py
+Like test_companion.py, it restarts itself in a throwaway home folder if needed.
+"""
+import argparse, importlib.util, os, signal, subprocess, sys, tempfile, time
 from pathlib import Path
-SCRIPT = Path(sys.argv[1]).resolve()
+
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                             epilog="Output: one PASS/FAIL line per check. Exit status 0 when everything "
+                                    "passes, 1 otherwise.")
+ap.add_argument("script", nargs="?", default=str(HERE.parent / "refragmented-linux.py"),
+                help="path to refragmented-linux.py (default: next to the tests folder)")
+ARGS = ap.parse_args()
+if not os.environ.get("DISPLAY"):
+    sys.exit("DISPLAY is not set: start an X server such as 'Xvfb :1 &' and run with DISPLAY=:1")
+if not str(Path.home()).startswith(tempfile.gettempdir()):
+    env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="rf-test-home-"))
+    os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), ARGS.script], env)
+SCRIPT = Path(ARGS.script).resolve()
 spec = importlib.util.spec_from_file_location("rf", SCRIPT); rf = importlib.util.module_from_spec(spec)
 sys.modules["rf"] = rf; spec.loader.exec_module(rf)
 from Xlib import X, display, Xatom
@@ -89,4 +117,5 @@ out = stop(proc)
 check("block mouselook: real I passes before, blocked during, passes after mouse look",
       before == ["i"] and during == [] and after == ["i"])
 if fails: print(out, blocked, helper_keys, before, during, after)
+print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

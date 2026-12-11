@@ -1,17 +1,37 @@
 #!/usr/bin/env python3
-"""Run the embedded Wayland worker against fake input devices (needs python3-evdev, no real devices or root).
+"""Tests for the Wayland input worker embedded in wayland-worker.sh.
 
-Usage: python3 -I tests/test_worker.py wayland-worker.sh refragmented-linux.py
+The worker program is taken out of wayland-worker.sh and run for real, but against fake
+keyboard and mouse devices and a fake uinput device that records the keys it would send. It
+checks the default and remapped bindings, that capture and the face buttons send the right
+game keys, that --bind refuses reserved keys and unsafe codes, that controllers are never
+opened, and --block-real-keys (keyboard grab only when no key is held, real I/J/K/L/X/Z/F/M
+dropped, other keys passed on, held keys released afterwards).
+
+Needs python3-evdev (only for its key code tables). Needs no root, no /dev/input or
+/dev/uinput access, and never installs anything. Prints SKIP and exits 0 without evdev.
 """
-import importlib.util, os, re, sys, tempfile, threading, time
+import argparse, importlib.util, os, re, sys, tempfile, threading, time
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                             epilog="Output: one PASS/FAIL line per check (worker status lines such as "
+                                    "'Mouse look: True' are printed too), then the failure count. "
+                                    "Exit status 0 when everything passes, 1 otherwise.\n\n"
+                                    "example:\n  python3 tests/test_worker.py")
+ap.add_argument("worker_script", nargs="?", default=str(HERE.parent / "wayland-worker.sh"),
+                help="path to wayland-worker.sh (default: next to the tests folder)")
+ap.add_argument("script", nargs="?", default=str(HERE.parent / "refragmented-linux.py"),
+                help="path to refragmented-linux.py, used to build the worker's arguments (default: next to the tests folder)")
+ARGS = ap.parse_args()
 
 try:
     from evdev import ecodes as e
 except ImportError:
     print("SKIP: python3-evdev is not installed"); sys.exit(0)
 
-sh, companion = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+sh, companion = Path(ARGS.worker_script).resolve(), Path(ARGS.script).resolve()
 src = re.search(r"cat <<'EOF' > \"\$worker_file(?:\.tmp)?\"\n(.*?)\nEOF\n", sh.read_text(), re.S).group(1)
 tmp = Path(tempfile.mkdtemp()) / "worker.py"; tmp.write_text(src)
 

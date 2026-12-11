@@ -1,14 +1,36 @@
-"""Run with: HOME=<tmp> python3 tests/test_companion.py <path-to-refragmented-linux.py>"""
-import dataclasses, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+#!/usr/bin/env python3
+"""Unit and command-line tests for refragmented-linux.py.
+
+Covers argument parsing, saved defaults (config.json), scroll speed, camera key taps, runner
+and prefix discovery, worker version checks, installation checks, process matching, the
+Steam shortcuts.vdf reader/writer, the launcher wrapper and .desktop entry, key bindings,
+--block-real-keys settings, and end-to-end runs of the CLI (create/remove shortcuts,
+--bind, --clear-defaults, ...). Nothing here needs a display, Wine, Steam or root.
+
+Everything runs inside a throwaway home folder: if HOME is not already a temporary folder,
+the script makes one and restarts itself there, so your real configuration, shortcuts and
+Steam files are never touched. Fake Steam, Proton and Wine folders are created inside it.
+"""
+import argparse, dataclasses, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
-# Never touch the real user's files: everything lives under the throwaway HOME.
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                             epilog="Output: one PASS/FAIL line per check, then the failure count. "
+                                    "Exit status 0 when everything passes, 1 otherwise.\n\n"
+                                    "example:\n  python3 tests/test_companion.py")
+ap.add_argument("script", nargs="?", default=str(HERE.parent / "refragmented-linux.py"),
+                help="path to refragmented-linux.py (default: the one next to the tests folder)")
+ARGS = ap.parse_args()
+
+# Never touch the real user's files: everything lives under a throwaway HOME.
 if not str(Path.home()).startswith(tempfile.gettempdir()):
-    sys.exit("Run with HOME set to a temporary folder, e.g. HOME=\"$(mktemp -d)\"")
+    env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="rf-test-home-"))
+    os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), ARGS.script], env)
 os.environ["XDG_CONFIG_HOME"] = str(Path.home() / ".config")
 os.environ["XDG_DATA_HOME"] = str(Path.home() / ".local/share")
 
-SCRIPT = Path(sys.argv[1]).resolve()
+SCRIPT = Path(ARGS.script).resolve()
 spec = importlib.util.spec_from_file_location("rf", SCRIPT)
 rf = importlib.util.module_from_spec(spec)
 sys.modules["rf"] = rf
