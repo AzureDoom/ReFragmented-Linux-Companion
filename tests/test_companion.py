@@ -258,6 +258,17 @@ check("bindings: default worker args have no --bind", "--bind" not in rf.worker_
 check("bindings: every input has an X11 and evdev name", all(isinstance(x, (str, tuple)) and c.startswith(("KEY_", "BTN_"))
       for x, c in rf.INPUTS.values()))
 
+# --- block real keys ---
+bc = HOME / "block.json"
+bc.write_text(json.dumps({"block_real_keys": "mouselook"})); check("block: saved mode loads", rf.load_saved_config(bc).get("block_real_keys") == "mouselook")
+bc.write_text(json.dumps({"block_real_keys": "sometimes"})); check("block: invalid mode dropped", "block_real_keys" not in rf.load_saved_config(bc))
+check("block: default off, no worker flag", st.block_real_keys == "off" and "--block-real-keys" not in rf.worker_args(st))
+wa2 = rf.worker_args(dataclasses.replace(st, block_real_keys="always"))
+check("block: worker flag passed", wa2[wa2.index("--block-real-keys") + 1] == "always", wa2)
+check("block: kept in shortcuts", rf.forward_shortcut_args(P.parse_args(["--block-real-keys", "always"]))[-2:] == ["--block-real-keys", "always"])
+check("block: CLI rejects bad mode", raises(lambda: P.parse_args(["--block-real-keys", "maybe"]), SystemExit))
+check("block: CLI overrides saved", rf.merge_settings(P.parse_args(["--block-real-keys", "off"]), {"block_real_keys": "always"}).block_real_keys == "off")
+
 rb1 = cli("--bind", "triangle=q,mouse_back", "--bind", "square=none")
 saved_b = json.loads(rf.CONFIG_PATH.read_text()).get("bindings") if rf.CONFIG_PATH.exists() else None
 check("cli: --bind saves only changes", rb1.returncode == 0 and saved_b == {"triangle": ["q", "mouse_back"], "square": []}, rb1.stdout + rb1.stderr)
@@ -271,6 +282,14 @@ rb4 = cli("--show-bindings")
 check("cli: --show-bindings marks changes", "[default: tab]" in rb4.stdout and "Reserved" in rb4.stdout, rb4.stdout)
 rb5 = cli("--reset-bindings", "square")
 check("cli: reset one action", json.loads(rf.CONFIG_PATH.read_text())["bindings"] == {"triangle": ["q", "mouse_back"]}, rb5.stdout + rb5.stderr)
+rf.CONFIG_PATH.write_text(json.dumps({"version": 2, "wine_prefix": "/p", "sensitivity": 2.0,
+                                      "bindings": {"triangle": ["q"]}}))
+rc1 = cli("--clear-defaults")
+kept = json.loads(rf.CONFIG_PATH.read_text())
+check("cli: clear-defaults keeps key bindings", rc1.returncode == 0 and "wine_prefix" not in kept
+      and kept.get("bindings") == {"triangle": ["q"]}, rc1.stdout + rc1.stderr + str(kept))
+rc2 = cli("--show-defaults")
+check("cli: show-defaults points to --show-bindings", "see --show-bindings" in rc2.stdout, rc2.stdout)
 rb6 = cli("--reset-bindings")
 check("cli: reset all removes bindings", rb6.returncode == 0 and "bindings" not in json.loads(rf.CONFIG_PATH.read_text()), rb6.stdout + rb6.stderr)
 rf.CONFIG_PATH.unlink()

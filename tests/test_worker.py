@@ -12,7 +12,7 @@ except ImportError:
     print("SKIP: python3-evdev is not installed"); sys.exit(0)
 
 sh, companion = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-src = re.search(r"cat <<'EOF' > \"\$worker_file\"\n(.*?)\nEOF\n", sh.read_text(), re.S).group(1)
+src = re.search(r"cat <<'EOF' > \"\$worker_file(?:\.tmp)?\"\n(.*?)\nEOF\n", sh.read_text(), re.S).group(1)
 tmp = Path(tempfile.mkdtemp()) / "worker.py"; tmp.write_text(src)
 
 def load(name, path):
@@ -34,31 +34,34 @@ class Dev:
     def capabilities(s): return s.caps
     def read(s): os.read(s.fd, 100); q, s.q = s.q, []; return q
     def push(s, *evs): s.q += [Ev(e.EV_KEY, c, v) for c, v in evs]; os.write(s.wfd, b"x"); time.sleep(0.05)
-    def grab(s): pass
-    def ungrab(s): pass
+    grabbed = False; held = ()
+    def active_keys(s): return list(s.held)
+    def grab(s): s.grabbed = True
+    def ungrab(s): s.grabbed = False
     def close(s): pass
 
-def run(bindings, script):
-    """Start a fresh worker with the companion's arguments for these bindings, play the script, return keys sent."""
+def run(bindings, script, block="off", passed=None):
+    """Start a fresh worker with the companion's arguments for these bindings, play the script, return game keys
+    sent (keys passed through for --block-real-keys go to the passed list)."""
     w = load(f"worker{time.monotonic_ns()}", tmp)
     out = []
     kbd = Dev("kbd", {e.EV_KEY: [e.KEY_A, e.KEY_SPACE]}); mouse = Dev("mouse", {e.EV_REL: [e.REL_X, e.REL_Y], e.EV_KEY: [e.BTN_LEFT]})
     devs = {"/k": kbd, "/m": mouse}
     class UI:
-        def __init__(s, *a, **k): pass
+        def __init__(s, *a, name="", **k): s.target = passed if "passthrough" in name else out
         def write(s, t, code, v):
-            n = e.KEY[code]; out.append((n[0] if isinstance(n, list) else n, v))
+            n = e.KEY[code]; s.target.append((n[0] if isinstance(n, list) else n, v))
         def syn(s): pass
         def close(s): pass
     w.UInput = UI; w.InputDevice = devs.__getitem__; w.evdev.list_devices = lambda: list(devs)
     w.signal.signal = lambda *a: None
     r, wr = os.pipe(); old_stdin = sys.stdin; sys.stdin = os.fdopen(r, "rb", 0)
     st = rf.Settings(install_dir=None, scroll_zoom=False, title=None, bindings=bindings, steam_path=None,
-                     invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0)
+                     invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0, block_real_keys=block)
     sys.argv = ["worker"] + rf.worker_args(st)[4:]
     t = threading.Thread(target=w.main, daemon=True); t.start()
     os.write(wr, b"FOCUS:1\n"); time.sleep(0.05)
-    script(kbd, mouse)
+    script(kbd, mouse) if script.__code__.co_argcount == 2 else script(kbd, mouse, w)
     os.write(wr, b"FOCUS:0\n"); time.sleep(0.05); os.close(wr); t.join(2)
     sys.stdin = old_stdin
     return out
@@ -85,6 +88,34 @@ out = run(custom, remapped)
 check("worker: remapped bindings", out == [("KEY_M", 1), ("KEY_M", 0), ("KEY_Z", 1), ("KEY_Z", 0),
       ("KEY_F", 1), ("KEY_F", 0), ("KEY_X", 1), ("KEY_X", 0)], out)
 
+
+# --block-real-keys
+def blocking(k, m):
+    k.push((e.KEY_Q, 1)); k.push((e.KEY_Q, 0))            # not blocked yet (mouselook mode, capture off)
+    k.held = (e.KEY_W,); k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))   # W held: grab waits
+    grabbed_while_held = k.grabbed
+    k.held = (); k.push((e.KEY_W, 0)); time.sleep(0.05)
+    grabbed_after = k.grabbed
+    k.push((e.KEY_I, 1)); k.push((e.KEY_I, 0))            # real I: dropped
+    k.push((e.KEY_Q, 1)); k.push((e.KEY_Q, 0))            # Q: passed through
+    k.push((e.KEY_TAB, 1)); k.push((e.KEY_TAB, 0))        # Tab: passed through and Triangle (M)
+    k.push((e.KEY_E, 1))                                  # still held when mouse look turns off
+    k.push((e.KEY_F8, 1)); k.push((e.KEY_F8, 0))
+    blocking.state = (grabbed_while_held, grabbed_after, k.grabbed)
+passed = []
+out = run(B, blocking, "mouselook", passed)
+check("worker block: keyboard grabbed only once no key is held, released after mouse look",
+      blocking.state == (False, True, False), blocking.state)
+check("worker block: real I dropped, other keys passed on, held keys released on ungrab",
+      passed == [("KEY_Q", 1), ("KEY_Q", 0), ("KEY_TAB", 1), ("KEY_TAB", 0), ("KEY_E", 1),
+                 ("KEY_F8", 1), ("KEY_E", 0), ("KEY_F8", 0)], passed)
+check("worker block: helper's own M still sent", out == [("KEY_M", 1), ("KEY_M", 0)], out)
+passed = []
+run(B, lambda k, m: (k.push((e.KEY_I, 1)), k.push((e.KEY_I, 0))), "always", passed)
+check("worker block always: active without mouse look", passed == [], passed)
+passed = []
+out = run(B, lambda k, m: (k.push((e.KEY_I, 1)), k.push((e.KEY_Q, 1))), "off", passed)
+check("worker block off: nothing grabbed or passed", passed == [], passed)
 w = load("wparse", tmp)
 for spec in ["circle=KEY_X", "capture=BTN_LEFT", "triangle=KEY_F9", "triangle=KEY_LEFTCTRL", "triangle=../x",
              "triangle=BTN_TOUCH", "triangle=KEY_NOPE", "capture=none", "nope=KEY_Q"]:
