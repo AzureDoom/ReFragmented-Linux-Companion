@@ -2,6 +2,172 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.15] - review fixes: safer saving, devices, focus, blocking and worker startup
+
+Fixes for the upstream review of the pull request. The main aim: the companion must never leave a key stuck or act outside the game. Saved settings carry over. **Wayland users:** the worker is now 4.15; run `python3 refragmented-linux.py --reinstall-worker` once (the companion offers it).
+
+### Fixed
+- **Saving only after the checks pass.** `--save-defaults` and the first-run "Save this configuration" question used to save before the installation and runner checks ran. They now come after the checks, so a failed setup is never saved. `--check-only` never changes `config.json`: it no longer asks the question, and `--save-defaults` is ignored with a note (use `--save-only` to save without launching).
+- **Several keyboards and mice on Wayland (worker 4.15).** Held keys, mouse buttons, Shift/Ctrl and keys passed on during `--block-real-keys` are now tracked per device. Releasing a key on one keyboard no longer releases it while another keyboard still holds it, and a passed-on key stays down while any keyboard holds it.
+- **Unplugging a device on Wayland** releases every key and button it was holding, at once. This works whether the unplug shows up as a read error or only as the device leaving the device list. Mouse look ends only when the last keyboard, or the mouse in use, is gone.
+- **Stricter game-window focus.** A window counts as the game only while the game client of the selected prefix runs. A window whose process is known (`_NET_WM_PID`) must belong to that client, so another program's window, or a second game copy in another prefix, never counts, even with a matching title or WM_CLASS (fails closed). Only windows without a process, or from another PID namespace, fall back to WM_CLASS or `--title`. On a Wayland desktop the desktop's active window (`_NET_ACTIVE_WINDOW`) now decides. X keyboard focus left on the game while a native Wayland program is in front no longer counts, so the worker never grabs your keyboard for another program. In an X11 session and in gamescope, X focus still decides.
+- **X11 key blocking:** a key grab that fails because another program already holds that key is now detected. The helper prints `blocking is partial` with the keys that still reach the game, and notes when they are all blocked again. While you hold a blocked key, the keyboard grab X starts is ended before each of the helper's own presses, so they still reach the game. The README describes the limits of blocking on X11.
+- **Worker startup can no longer hang.** The worker now prints a first line as soon as sudo has started it. From then on it has 15 s to get ready; with the passwordless rule, sudo has 20 s to start it. The password prompt itself is never timed. A worker that exits, hangs or ignores its stop signal is stopped (input closed, then terminate, then kill) and the companion reports it.
+- **No lost settings at exit.** Every change to `config.json` now happens under a lock: a thread lock inside the companion and a file lock between programs, such as the settings window. The worker's output thread is joined before the companion saves its settings at exit, so a scroll speed changed in game just before quitting is kept.
+
+### Tests
+- New regression tests for each point: check-only and failed checks never save (also with a terminal), two keyboards holding the same key, unplugging a keyboard or mouse while it holds a key or button, Shift held on an unplugged keyboard, passed-on keys across keyboards, unrelated windows and a second game instance with the game's title and class, a PID from another namespace, X focus versus the active window (native Wayland program in front, another X program active), a key grabbed by another program, real and helper key presses at the same time, worker startup timeouts (hung, silent, exiting, ignoring SIGTERM, older worker), a scroll speed reported just before exit, and concurrent config writers in threads and another process.
+
+## [Patch 4.14] - L1, R1, L2, R2, L3 and R3, and a key probe
+
+Xero found the game's keys for the shoulder and stick buttons with the new key probe, on client v0.1.753a. Saved settings carry over. **Wayland users:** the worker is now 4.14; run `python3 refragmented-linux.py --reinstall-worker` once (the companion offers it). Until then your custom bindings fall back to the defaults.
+
+### Added
+- **L1, R1, L2, R2, L3 and R3 actions** (`l1`, `r1`, `l2`, `r2`, `l3`, `r3`), which send the game's `Q`, `E`, `1`, `2`, `C` and `V`: L1/R1, L2/R2 (the shortcut sets), L3 (centre camera) and R3 (map size). They start unbound, because the game's own keys already work; bind them to a mouse button or another key with `--bind l1=mouse_back`, or in the window's **Key remapping** tab, which has a new "Shoulder and stick buttons" section. They work with both input backends, and `--block-real-keys` never blocks them. No keyboard key was found for Start or Select.
+- **`--probe-keys [ask|watch|results|reset]`** finds the game's keys one key at a time. If the game isn't running, it offers to start it, then waits for Enter so you can log in first. `ask` asks what each controller button and each keyboard key did; `watch` taps the keys into the focused game window (X11/XWayland); `results` matches keys to controller buttons. Answers are kept in `~/.config/refragmented-linux/key-probe.json`.
+
+### Changed
+- More of the game's own keys are now reserved and can't be bound: `q e 1 2 c v`, the arrow keys (movement), `backspace` (cancel), `alt_l` (moves the camera) and `f1` (developer console). A saved binding that used one of these is dropped with a warning; bind that action to another key, for example `r`, `g`, `h` or a function key.
+- Wayland worker 4.14: knows the new actions and reserved keys.
+- The settings window is version 4.14.
+
+## [Patch 4.13] - logs, light and dark themes, shortcuts one at a time, system checklists
+
+Xero confirmed the 4.12 settings window's Launch game button on the real game. Saved settings carry over; the worker stays at 4.11. **Shortcut users:** create your game shortcut again once (`--create-shortcut game-steam`, or Update in the window) so the launcher wrapper uses the new logging.
+
+### Added
+- **Run logs, on by default.** Every run of the companion is now logged in `~/.local/share/refragmented-linux/last-run.log`, also when started from a terminal (where the output still appears as usual), including Wine's and Proton's output and the Wayland worker's errors. The newest three are kept: the last log becomes `.1`, that one `.2`, and the oldest is deleted. `--no-logs` turns logging off and is remembered (`--logs` turns it back on); the window has a **Keep logs** switch. One-shot commands (`--check-files`, `--bind`, ...) don't start a new log. Wine writes through a separate `tee` process, so the game never loses its output if the helper stops first.
+- **Shortcuts one at a time.** `--create-shortcut [TARGET]` creates one shortcut that opens either the game (through the companion, in a terminal when it needs one) or the settings window, in one place: `game-menu`, `game-desktop`, `game-steam`, `settings-menu`, `settings-desktop`. Without a target it lists them and asks what the shortcut should open, then where. `--remove-shortcut [TARGET]` removes one (the wrapper goes with the last game shortcut) and `--list-shortcuts` shows which exist. `--create-shortcuts` and `--remove-shortcuts` still do everything at once.
+- **X11 and Wayland checklists** in `--check-files`, which now prints three groups: Files, X11 / XWayland (DISPLAY, python-xlib, the X server and its XTEST, XInput 2.1 and XFIXES extensions, and on a Deck the trackpad node for the stick feel), and Wayland worker (session, python3-evdev for the system Python, `/dev/uinput`, the `input` group, installer tools, the installed worker and its version, service account, udev rule, uinput at boot, passwordless start). Parts that only the other input backend needs are marked `MISS` and don't count as problems; a missing DISPLAY (for example over SSH) is a warning.
+- Settings window:
+  - **Light and dark themes** that follow the desktop: the XDG desktop portal first, then COSMIC's, KDE Plasma's, GNOME's or GTK's, and Xfce's own setting. Light, Dark or Follow desktop under Game & runner > This window (saved), or `--theme`.
+  - A **Checks** tab with the file and system checks as a grouped list, and a **Shortcuts & tools** tab listing every shortcut with its state and Create/Update and Remove buttons.
+  - **Tighter layout:** a one-line header, no footer, a larger default size, and the Output as a resizable pane at the bottom that opens by itself when a command runs.
+  - Launch game without a terminal app now follows the run's own log.
+
+### Fixed
+- `--check-files` reported XInput 2.1 as missing with some python-xlib versions.
+
+## [Patch 4.12] - optional settings window
+
+A new, optional settings window, plus the command-line options it needs, so everything works from both. No changes to mouse look or the worker: the worker stays at 4.11, and saved settings carry over. **Shortcut users:** re-run `python3 refragmented-linux.py --create-shortcuts` once to add the **ReFragmented Settings** menu entry.
+
+### Added
+- **`refragmented-gui.py`, an optional settings window** (Tk, which SteamOS and most desktops include; no other dependencies, no root). It runs separately and you never need it to play. It loads `refragmented-linux.py` from the same folder and uses its own functions to read, check, and write `config.json`, so the window and the command line always agree. Tabs:
+  - **Controls:** sliders with their minimum and maximum, plus typed values (validated against the same limits as the command line), on/off switches, and choice buttons with an explanation for each setting. Shows the equivalent command.
+  - **Key remapping:** press a key or click a mouse button to add it, or pick it from a list (for a Steam Deck without a keyboard). Reserved keys are refused with the reason, an input used by another action can be moved after asking, and actions reset one at a time or all together.
+  - **Game & runner:** runner (automatic, best Wine or Proton, any detected build, or a chosen file), prefix with **Find prefixes**, game and Steam folders, backend, and window title.
+  - **Files & tools:** the file checker as a table, and every tool (check installation, shortcuts, python-xlib, worker reinstall, logs, forget settings, full cleanup), each running the matching command-line option with its output shown.
+  - Save and Revert, unsaved-change and invalid-value markers, a question before closing or launching with unsaved changes, and **Launch game** in a terminal window when one is installed (or in the background, logged to `gui-launch.log`). Dark theme, sized for the Steam Deck's 1280x800 screen in Desktop Mode, and it scrolls on smaller screens.
+  - Without Tk it prints (and shows with kdialog or zenity, when present) how to install it.
+- `--check-files`: one read-only report on every file the toolkit uses or creates: `config.json` (unreadable, invalid values, or readable by other users), the runner, the prefix, the launcher and game program under the new or old names, other installation problems, the game's `settings.xml` and camera speed, the launcher wrapper (missing, not executable, or pointing at a companion that moved), menu entries, the Steam shortcut, python-xlib, `wayland-worker.sh`, the installed worker's version, the settings window, and the logs. Exit status 1 when something needs fixing.
+- `--save-only`: remember the control, runner, and prefix options given with it, then exit without checking or launching. The window's Save button does the same.
+- `--cleanup --yes`: confirm the cleanup in advance, for scripts and the window (which asks in its own dialog first). Without `--yes`, `--cleanup` still asks in a terminal.
+- `--game-camera-speed off`: stop setting the game's camera speed (removes the saved value).
+- `--create-shortcuts` adds a **ReFragmented Settings** application menu entry when `refragmented-gui.py` is next to the companion; `--remove-shortcuts` and `--cleanup` remove it, and the window's launch log.
+- `tests/test_gui.py`: the window's settings logic, and the real window driven under Xvfb.
+
+### Fixed
+- `--bind square=none` (unbinding a face button) was saved but ignored with a warning on the next start, so the button kept its default. It now stays unbound.
+- Saving a setting as "not set" now removes it from `config.json` instead of writing `null`. Older `null` entries still load, and the file checker doesn't flag them.
+
+### Docs
+- README: a Settings window section with a table of command-line equivalents, `--check-files` as the first troubleshooting step, a "settings window doesn't open" entry, Tk in Requirements, the new options (and the missing `--game-camera-speed` row) in the options table, and the window mentioned for the Steam Deck setup and removal. `--help` lists the new options and examples.
+- tests/README: `test_gui.py`, and the new command-line tests.
+
+## [Patch 4.11] - smooth camera, trackpad stick and faster turning
+
+Confirmed on a Steam Deck and a desktop PC. **Wayland users:** run `python3 refragmented-linux.py --reinstall-worker` once (worker 4.11). The companion offers it when it finds the old worker; until then it warns and keeps the old behaviour. **Shortcut users:** quit Steam and re-run `python3 refragmented-linux.py --create-shortcuts` once, so the launcher wrapper picks up the new log handling. Saved settings carry over.
+
+### Changed
+- **Camera keys are held instead of tapped**, so mouse look and scroll zoom turn smoothly. The helper used to tap `I`/`J`/`K`/`L` (30 ms down, 30 ms up), because an older game build turned the camera once per key press; the current game turns smoothly while a key is held, and the taps looked choppy. The key now stays down while movement is pending and through gaps of up to 40 ms between mouse events, so steady movement is one continuous hold, and a tiny movement still presses for at least 50 ms. On the real game window under X11, 1.5 s of steady movement is one press per axis instead of 22 taps. X11 helper and Wayland worker.
+- **Brief focus flicker no longer ends mouse look**: keys are released at once, but mouse look ends only after 0.3 s without focus. On a Steam Deck a short focus flicker turned it off. X11 helper and Wayland worker.
+- Docs and help: `I`/`K` zoom the camera in this game rather than tilt it. The README, `--help` and the controls table say so and recommend F9 (or `--scroll-zoom`) to put zoom on the wheel, so the mouse only turns left and right.
+- The Steam Deck hint printed at start mentions `--camera-feel stick` and `--game-camera-speed`.
+
+### Added
+- `--camera-keys {hold,tap}`: `hold` is the default; `tap` brings back the old taps for older game builds. The X11 helper says at start when taps are in use.
+- `--game-camera-speed FLOAT` (0.25 to 3.0): sets the game's own **Camera rotation sensitivity** (its Controls menu; `camera_rotation_sensitivity` in `Settings/Public/settings.xml`) before launch. It also speeds up turning with the helper's held keys, which was confirmed on a Deck. Only that value is changed, the original file is kept as `settings.xml.refragmented-orig.bak` the first time, and nothing is written while the game is running (it saves its own settings when it exits). `--check-only` and launches show the current value.
+- `--camera-feel stick` (Steam Deck, X11 backend): the right trackpad turns the camera like an analog stick. Touching left or right of its centre holds `J` or `L` for as long as the finger stays there; lifting or sliding back to the centre releases it at once (10% deadzone). A trackpad set to Mouse sends nothing while the finger rests, so the helper reads the finger position from the Deck controller's hidraw node instead: plain reads, readable by the signed-in user, no root, no Steam Input change, and Steam keeps working. Zoom stays on the wheel (F9). Without a Deck controller the mouse keeps turning the camera, with a note. The first turn each way is logged (`Stick: right (trackpad x = +0.52, holding L)`). The report layout comes from the kernel's hid-steam driver and was checked live on a Deck.
+- All three new options are remembered like the other controls and passed on by `--create-shortcuts`.
+- The launcher wrapper keeps the previous run's output as `last-run.log.1`, so a crash's log survives the next launch. `--remove-shortcuts` and `--cleanup` remove it too.
+- A one-time log line when the pointer reaches the game window's edge during mouse look (re-centring isn't working).
+
+### Fixed
+- **Mouse look when the game holds the pointer.** Since game v0.1.758a, the game keeps an X pointer grab on a Steam Deck (Wine turns the game's own mouse capture into one), so every F8 ended in `Pointer grab failed`. If the pointer is still grabbed by someone else half a second after F8 while the game has focus, mouse look now starts without a grab: the cursor is hidden and re-centred as usual and the camera follows the mouse. The grab-failed hint now names the game as a possible holder.
+- **Clicks and the wheel in that mode.** The helper now reads mouse buttons and the wheel through XInput2 raw events, which arrive whatever holds the grab, so scroll zoom and the mouse-button bindings keep working (the game also receives the clicks itself). With the normal grab, a click still counts once. Needs XInput 2.1, which current X servers and XWayland have. Confirmed on a Deck.
+- `tests/test_companion.py` crashed on a real SteamOS system when not run as root (the Wayland worker check read the settings before refusing). The refusal now comes first, and the test checks it as a normal user.
+
+### Docs
+- README (Steam Deck): turn off the Steam Overlay for the ReFragmented shortcut (setup step and troubleshooting): a Deck froze while the game started with the overlay on, and not with it off. What else to try if it still freezes, and how to tell that apart from a freeze when mouse look starts, using `last-run.log`.
+- README (Steam Deck): `--camera-feel stick`, the game's Camera rotation sensitivity, and the right trackpad as Joystick for the game's own analog camera.
+- README: in mouse look without a grab, a click can count twice (the game's own response plus the helper's Circle or Cross); bind Circle and Cross to keys or back buttons if that gets in the way.
+- README: a table of which features work on X11, Wayland and the Steam Deck.
+
+## [Patch 4.10] - Steam Deck Gaming Mode confirmed
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. Confirmed working on a Steam Deck in Desktop Mode and Gaming Mode (mouse look, L4/R4 toggles, scroll zoom, Exit game). Rechecked on a desktop: X11 with the real game under both file names, key remapping, `--block-real-keys`, Wine and Proton runner handling, and the Wayland worker's tests.
+
+### Fixed
+- Mouse look on XWayland (Steam Deck Desktop and Gaming Mode): the pointer drifted to the screen edge instead of staying centred, because XWayland ignores pointer warps unless the cursor is hidden while the pointer is confined. The helper now hides the cursor with XFixes while mouse look is on, so XWayland locks the pointer and keeps it centred, and shows it again when mouse look ends (the X server also does so if the helper dies). On X11 desktops the cursor is now hidden during mouse look too.
+- A runner saved as the real file behind the system `wine` (such as `/usr/bin/wine-stable` reached through Debian/Ubuntu alternatives) was shown as `usr`. It is now shown as **System Wine**. It always ran the right Wine.
+
+### Added
+- The helper logs `Scroll wheel input received.` the first time a wheel event arrives, so `last-run.log` shows whether the Deck sends any.
+- Turning scroll zoom on while mouse look is off prints a note that the wheel is only read during mouse look.
+- Steam Deck advice (in the helper's hint and the README): set the left trackpad to Scroll Wheel for scroll zoom.
+- The helper logs `Ignored f9 (scroll zoom): ...` (or the mouse look key) when the key arrives while no game window has focus, and says whether the game is running, so `last-run.log` shows why a toggle did nothing.
+- README: the exact Steam Input bindings confirmed on a Deck (trackpad click, left trackpad as Scroll Wheel, L4/R4 = F8/F9), and a note to turn mouse look off before using menus or quitting.
+- The helper logs `Sending the first virtual key press (...)` once per run, so a log shows whether a problem started at the first virtual input.
+
+### Changed
+- **Gamescope mitigation.** One Deck run froze the whole system at the helper's first virtual input in Gaming Mode (gamescope logged `gamescope_ei: Unhandled libei event!`); the next run was fine, so it looks like an intermittent gamescope bug. Under gamescope the helper now waits 0.5 s after the game window first has focus before sending any virtual input, and warps the pointer back to the centre at most 20 times a second unless it is more than 48 px away. Pointer motion between warps is tracked, so camera movement is unchanged (checked against the real game under X11: the same tap rate with and without the gamescope path). This is a mitigation, not a confirmed fix, but the freeze has not come back in later Deck tests.
+- The renderer hint from Patch 4.9 now warns about **Automatic** only with Proton, where it failed on the Deck. Under Wine on desktops Automatic worked, so the hint was noise there. **DirectX 12** is still flagged for every runner.
+- Tests: checks for the 4.9 additions (renamed game files, runner ranking, the most recent Steam account, the renderer hint for each runner, a quoted `ID="steamos"`) and the System Wine label.
+
+## [Patch 4.9] - Steam Deck test fixes and the game's new file names
+
+Built during the first Steam Deck test; its changes ship in Patch 4.10.
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. Tested on a real Steam Deck (SteamOS, GE-Proton9-5) in Desktop Mode and Gaming Mode.
+
+### Fixed
+- **The game's new file names.** Client v0.1.753a renamed `Re-Fragment Launcher.exe` to `Epitaph Launcher.exe` and `Data/Re-Fragment.exe` to `Data/Epitaph.exe`, and the launcher renames them itself when it updates. The installation check, prefix discovery, the launch, the setup help and game window detection now accept both names. Before, an updated install failed `--check-only` and mouse look could not find the game window.
+- Runner auto-selection ranked runners in reverse folder order, so a Steam Deck picked **Proton Hotfix** first. Runners are now ranked: System Wine, then GE-Proton and stable Valve Proton (newest first, GE-Proton on a tie), then Proton Experimental, then the rest (Hotfix, betas, tkg, ULWGL, ...).
+- The "Wayland detected with X11 backend" warning no longer appears on SteamOS or under gamescope, where X11 is the intended backend.
+- `--create-shortcuts` added the Steam shortcut to every account in `userdata`, creating a `shortcuts.vdf` for accounts that never had one. It now uses the account that signed in most recently (from `loginusers.vdf`), and falls back to all accounts only if that is unknown.
+- The wrapper's SteamOS check now also matches `ID="steamos"` in `/etc/os-release`.
+- `tests/test_x11.py` now finds the python-xlib copy from `--install-xlib`, so it runs on SteamOS.
+
+### Added
+- On SteamOS the helper prints how to reach F8/F9 on the Deck (map L4/R4 in the controller layout, or `--bind`), since the Deck has no F-keys.
+- The X11 helper logs a line when Steam's **Exit game** or Ctrl+C stops it, so `last-run.log` shows that keys and the pointer were released.
+- `--check-only` and the launch print a hint when the game's renderer is Automatic or DirectX 12, which fails under Proton with "Could not start the graphics device ... Parent device is lost". The README has a troubleshooting entry for it.
+- README: installing .NET 4.8 into a Proton prefix, including with the Protontricks Flatpak on a Steam Deck.
+
+## [Patch 4.8] - Steam Deck support
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. **Untested on real Steam Deck hardware**: tested on desktop Linux imitating SteamOS and Gaming Mode.
+
+### Added
+- **Steam Deck (SteamOS) support** for Desktop Mode and Gaming Mode, with no root and no changes to the read-only system. See the new Steam Deck section in the README for setup, the Gaming Mode shortcut, and a suggested Steam Input layout.
+- `--install-xlib` installs python-xlib for your user only, into `~/.local/share/refragmented-linux/python-libs`, using a temporary venv and pip. The companion finds it automatically, and `--cleanup` removes it. It also helps on any distribution without root or without a python-xlib package.
+- The launcher wrapper's output is saved to `~/.local/share/refragmented-linux/last-run.log` when it runs without a terminal (Gaming Mode, or the application menu). `--remove-shortcuts` and `--cleanup` remove it.
+
+### Changed
+- `--backend auto` now picks the X11 backend on SteamOS (in both modes) and in any gamescope session, because the game runs in XWayland there.
+- In Gaming Mode the wrapper never tries to open a terminal, even on a first run: it runs without prompts and logs instead.
+- Asking for the Wayland worker on SteamOS now stops with an explanation and points to the X11 backend.
+- The missing-Xlib error lists the Fedora and Arch packages as well as apt, and mentions `--install-xlib`. On SteamOS it suggests `--install-xlib` only.
+
+## [Patch 4.7] - Wine ntlm_auth check
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4.
+
+### Added
+- When the runner is Wine and `ntlm_auth` is not installed, the companion now prints a hint before launch with the install command for each distribution (`sudo apt install winbind` on Debian, Ubuntu, Linux Mint and Pop!_OS, plus Fedora, Arch and openSUSE). Without it, Wine prints `err:winediag:ntlm_check_version ntlm_auth was not found` and `no NTLM support`. The game normally works anyway, as confirmed on Linux Mint 22.3 Xfce, but installing it removes the error. The hint also appears with `--check-only`, and it isn't shown for Proton.
+- README troubleshooting table: entries for the `ntlm_auth` message and for the harmless .NET `AsyncCausalityTracer` / `RoGetActivationFactory` lines. The `CoGetContextToken` entry now says it's harmless when the launcher works.
+
 ## [Patch 4.6] - settings are remembered
 
 No worker reinstall is needed: the worker is unchanged from Patch 4.4.
