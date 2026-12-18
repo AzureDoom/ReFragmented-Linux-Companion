@@ -1006,6 +1006,25 @@ check("WM_CLASS: another .exe contradicts the game, a plain or empty class doesn
       rf.wm_class_contradicts_game(("notepad.exe", "wine")) and not rf.wm_class_contradicts_game(("epitaph.exe", "wine"))
       and not rf.wm_class_contradicts_game(("x", "y")) and not rf.wm_class_contradicts_game(()))
 
+# 4.19: gamescope's X input focus is trusted only when gamescope is the whole session (Gaming Mode).
+# Inside a gamescope window on a desktop it can't show whether that window is in front.
+saved_env = {k: os.environ.get(k) for k in ("XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY")}
+os.environ["GAMESCOPE_WAYLAND_DISPLAY"] = "gamescope-0"
+os.environ["XDG_CURRENT_DESKTOP"] = "gamescope"
+check("gamescope: Gaming Mode is a trusted session, not nested", rf.gamescope_is_desktop() and not rf.in_nested_gamescope())
+os.environ["XDG_CURRENT_DESKTOP"] = "KDE"
+check("gamescope: a gamescope window on a desktop is nested and not trusted (fail closed)",
+      rf.in_nested_gamescope() and not rf.gamescope_is_desktop())
+del os.environ["GAMESCOPE_WAYLAND_DISPLAY"]
+check("gamescope: a plain desktop is neither", not rf.in_nested_gamescope() and not rf.gamescope_is_desktop())
+for k, v in saved_env.items():
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
+check("Wayland backend: focus is never checked inside a nested gamescope", "if game_pids and not nested:" in
+      SCRIPT.read_text() and "trust_input_focus = gamescope_is_desktop()" in SCRIPT.read_text())
+
 # 4.18 strict focus, with a stand-in display: no _NET_ACTIVE_WINDOW means no verified focus.
 class FakeRoot:
     def __init__(s, prop): s.prop = prop

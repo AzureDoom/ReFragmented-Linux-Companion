@@ -11,7 +11,7 @@ dropped, other keys passed on, held keys released afterwards).
 Needs python3-evdev (only for its key code tables). Needs no root, no /dev/input or
 /dev/uinput access, and never installs anything. Prints SKIP and exits 0 without evdev.
 """
-import argparse, importlib.util, os, re, sys, tempfile, threading, time
+import argparse, contextlib, importlib.util, os, re, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -83,14 +83,29 @@ def run(bindings, script, block="off", passed=None, camera="hold"):
     r, wr = os.pipe(); old_stdin = sys.stdin; sys.stdin = os.fdopen(r, "rb", 0)
     global send_focus, current_out, current_devs
     current_out = out; current_devs = devs
-    send_focus = lambda on: os.write(wr, b"FOCUS:1\n" if on else b"FOCUS:0\n")
+    focus = {"on": True, "beat": True, "stop": False}
+
+    def send_focus(on):
+        focus["on"] = on
+        os.write(wr, b"FOCUS:1\n" if on else b"FOCUS:0\n")
+
+    def heartbeat():  # the companion repeats the focus state every 50 ms; it doubles as the heartbeat
+        while not focus["stop"]:
+            if focus["beat"]:
+                with contextlib.suppress(OSError):
+                    os.write(wr, b"FOCUS:1\n" if focus["on"] else b"FOCUS:0\n")
+            time.sleep(0.05)
+    global pause_heartbeat
+    pause_heartbeat = lambda paused: focus.__setitem__("beat", not paused)
     st = rf.Settings(install_dir=None, scroll_zoom=False, title=None, bindings=bindings, steam_path=None,
                      invert_y=False, scroll_step=1.0, backend="evdev", sensitivity=1.0, block_real_keys=block,
                      camera_keys=camera)
     sys.argv = ["worker"] + rf.worker_args(st)[4:]
     t = threading.Thread(target=w.main, daemon=True); t.start()
     os.write(wr, b"FOCUS:1\n"); time.sleep(0.05)
+    beat = threading.Thread(target=heartbeat, daemon=True); beat.start()
     script(kbd, mouse) if script.__code__.co_argcount == 2 else script(kbd, mouse, w)
+    focus["stop"] = True; beat.join(1)
     os.write(wr, b"FOCUS:0\n"); time.sleep(0.05); os.close(wr); t.join(2)
     sys.stdin = old_stdin
     return out
@@ -160,6 +175,18 @@ flick_out = run(B, flicker)
 check("worker focus: a 0.1 s flicker keeps mouse look (movement still turns)", ("KEY_L", 1) in flicker.after_short, flicker.after_short)
 check("worker focus: a 0.5 s loss ends mouse look (later movement ignored)",
       flick_out.count(("KEY_L", 1)) == flicker.after_short.count(("KEY_L", 1)), flick_out)
+
+# 4.19: fail closed when the helper stops confirming focus (stalled or stopped): the keyboard
+# grab for --block-real-keys and mouse look are released after FOCUS_STALE, not after the 10 s heartbeat.
+def stale(k, m):
+    time.sleep(0.2); stale.states = [k.grabbed]
+    pause_heartbeat(True); time.sleep(1.6); stale.states.append(k.grabbed)
+    pause_heartbeat(False); time.sleep(0.3); stale.states.append(k.grabbed)
+run(B, stale, block="always", passed=[])
+check("worker focus: block always grabs the keyboard while focus is confirmed", stale.states[0] is True, stale.states)
+check("worker focus: no confirmation for over a second releases the keyboard (fail closed, 4.19)",
+      stale.states[1] is False, stale.states)
+check("worker focus: confirmations again grab it again", stale.states[2] is True, stale.states)
 
 # 4.18: losing focus hands the mouse back at once; a quick return grabs it again.
 def grab_on_focus(k, m):
@@ -243,7 +270,7 @@ def modifier_unplug(k, m, w):
     k2 = kbd2()
     k2.push((e.KEY_LEFTSHIFT, 1)); k2.unplug()
     k.push((e.KEY_F9, 1)); k.push((e.KEY_F9, 0))
-import contextlib, io
+import io
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     run(B, modifier_unplug)

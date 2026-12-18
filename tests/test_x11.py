@@ -75,7 +75,10 @@ check("nothing matches while no game process runs", rf.focused_game_window(d, se
 l = make("Re-Fragment Launcher", ("re-fragment launcher.exe", "re-fragment launcher.exe"))
 check("launcher excluded", rf.focused_game_window(d, GP, "re-fragment") is None)
 p = make("untitled", ("x", "y"), pid=fake_game.pid)
-check("PID match", rf.focused_game_window(d, GP, None) is not None)
+check("fail closed: the game's PID number alone, without the game's WM_CLASS (a program in another PID "
+      "namespace can have the same number) (4.19)", rf.focused_game_window(d, GP, None) is None)
+p = make("untitled", ("epitaph.exe", "Wine"), pid=fake_game.pid)
+check("PID match with the game's WM_CLASS", rf.focused_game_window(d, GP, None) is not None)
 check("PID mismatch", rf.focused_game_window(d, {1}, None) is None)
 t = make("My Re-Fragment window", ("x", "y"))
 check("title override", rf.focused_game_window(d, GP, "re-fragment") is not None)
@@ -205,6 +208,17 @@ if d.has_extension("X-Resource") and real_xres(d, root.create_window(0, 0, 1, 1,
           rf.focused_game_window(d, GPR, "epitaph") is None)
     make("Epitaph window", ("x", "y"))
     check("XRes: --title doesn't make another program's window count", rf.focused_game_window(d, GPR, "epitaph") is None)
+    check("XRes: the server shares this PID namespace (it names this connection's own PID)",
+          rf.xres_shares_pid_namespace(d))
+    rec_window("untitled", ("x", "y"), pid=recorder.pid, size=50)
+    check("XRes: a game-created window counts on the server's word", rf.focused_game_window(d, GPR, None) is not None)
+    real_getpid = rf.os.getpid
+    rf.os.getpid = lambda: real_getpid() + 100000  # as if the helper ran in another PID namespace
+    rf._xres_namespace_cache.clear()
+    check("XRes from another PID namespace is not trusted (4.19)", not rf.xres_shares_pid_namespace(d))
+    check("...so the same window then needs the game's WM_CLASS too", rf.focused_game_window(d, GPR, None) is None)
+    rf.os.getpid = real_getpid
+    rf._xres_namespace_cache.clear()
 else:
     print("SKIP X-Resource tests (the X server doesn't report client PIDs)")
 # Backend smoke test: start with --no-launch, let it loop, then Ctrl+C.
