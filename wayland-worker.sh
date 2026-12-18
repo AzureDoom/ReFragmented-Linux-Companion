@@ -253,7 +253,7 @@ def parse_bindings(specs):
 
 # Keep these in step with refragmented-linux.py. The companion reads WORKER_VERSION from the
 # installed file and offers a reinstall when it differs from its own.
-WORKER_VERSION = '4.18'
+WORKER_VERSION = '4.19'
 SCROLL_NOTCH_HOLD = 0.10   # seconds of I/K hold per notch at sensitivity 1.0 and scroll step 1.0
 SCROLL_MAX_HOLD = 0.5      # notches add up to this, so steady scrolling keeps the key held
 MIN_SCROLL_STEP = 0.1
@@ -264,6 +264,7 @@ CAMERA_TAP_HALF = 0.03     # seconds down, then as long up, while movement is pe
 CAMERA_MIN_MOVE = 0.05     # every movement taps for at least this long, so small nudges count
 CAMERA_HOLD_GRACE = 0.04   # --camera-keys hold: release only after 40 ms without pending movement
 FOCUS_LOSS_GRACE = 0.3     # mouse look ends only after the game has been unfocused this long
+FOCUS_STALE = 1.0          # focus is lost when the helper hasn't confirmed it for this long (fail closed)
 
 # --block-real-keys: real presses of these keys never reach the game; the worker's own do.
 BLOCKED_CODES = (e.KEY_I, e.KEY_J, e.KEY_K, e.KEY_L, e.KEY_X, e.KEY_Z, e.KEY_F, e.KEY_M)
@@ -310,7 +311,7 @@ def main():
 
     keyboards = {}; mice = {}; grabbed_mice = set()
     captured = False; game_focused = False; pressed_keys = set(); sources = {a: set() for a in action_output}
-    focus_lost_at = 0.
+    focus_lost_at = 0.; focus_confirmed_at = 0.
     tap_key = [None, None]; tap_down = [False, False]; tap_next = [0., 0.]
     rem = [0., 0.]; last_heartbeat = time.monotonic(); last_tick = last_heartbeat; last_scan = 0.
     stdin_buf = b''; running = True
@@ -494,6 +495,8 @@ def main():
                         while b'\n' in stdin_buf:
                             line, stdin_buf = stdin_buf.split(b'\n', 1)
                             line = line.strip()
+                            if line == b'FOCUS:1':
+                                focus_confirmed_at = now
                             if line == b'FOCUS:1' and not game_focused:
                                 game_focused = True
                                 if captured: resume_mice()
@@ -547,6 +550,12 @@ def main():
                     drop_device(kind, path)
 
             if now - last_heartbeat > 10.: break
+            if game_focused and now - focus_confirmed_at > FOCUS_STALE:
+                # The helper stopped confirming focus (stalled, stopped, or its X checks hang): the
+                # game may no longer be in front, so keys and grabs are released as for FOCUS:0.
+                game_focused = False; focus_lost_at = now
+                release_all(); suspend_mice()
+                print('Game focus not confirmed for a while: input released', flush=True)
             update_keyboard_grabs()
 
             if captured and game_focused:

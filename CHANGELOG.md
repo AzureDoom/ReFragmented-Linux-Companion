@@ -4,7 +4,7 @@ All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only re
 
 ## [Patch 4.19] - Home tab, game client and server, every game setting, light/dark button
 
-Built on 4.18. Saved settings carry over, and the worker stays at 4.18, so there's nothing to reinstall.
+Built on 4.18. Saved settings carry over. **The worker is now 4.19**: on Wayland, accept the offered reinstall once, or run `python3 refragmented-linux.py --reinstall-worker`.
 
 ### Added
 - **Home tab** at the front of the settings window: a large **Launch game** button, the game client's version and whether it matches what the official launcher installed, whether the game server answers (checked in the background when the window opens, and with **Check again**), and what Launch game uses (runner, prefix, game folder, input). The server's address is never shown.
@@ -15,11 +15,22 @@ Built on 4.18. Saved settings carry over, and the worker stays at 4.18, so there
   - Choices the menu changes together stay together (Window mode and `fullscreen`, the CRT preset, the chat window style). **Match my monitor** sets the resolution to your screen, ultrawide included.
 - **Light/dark button** in the window's header: switches between the light and dark looks at once, keeps unsaved edits, and is remembered. **Follow desktop** is still under Game & runner > This window.
 
+### Fixed
+- **Overlapping PIDs between namespaces.** Recheck of 4.18's window matching found two remaining ways a window could be mistaken for the game:
+  - A window naming one of the game's PIDs counted with any window class except another `.exe`. A program in another PID namespace (a Flatpak app, a container) can have the same number as the game here, so a window that names a PID now always needs the game's exact window class (`epitaph.exe` or `re-fragment.exe`), unless the X server itself vouches for it.
+  - The X server's answer (X-Resource) was trusted even when the helper runs in another PID namespace than the server, where the same numbers name other processes. The server is now asked about the helper's own connection first; unless it names the helper's own PID, its answers are ignored.
+- **Wayland key blocking fails closed.**
+  - The worker kept the keyboard grabbed (and mouse look on) for up to 10 seconds if the helper stopped sending focus updates, for example when it hung. It now lets go after one second without a confirmation that the game has focus, and grabs again once confirmations resume.
+  - Inside a gamescope window on a desktop, the X keyboard focus was trusted as in Gaming Mode, although it can't show whether that window is in front. The worker's mouse look and key blocking now stay off there, with a warning. Gaming Mode is unchanged.
+
 ### Changed
 - The settings window is version 4.19, with seven tabs: Home, Controls, Keys (was Key remapping), Game settings, Game & runner, Checks and Tools (was Shortcuts & tools). The header is simpler: the title, then Revert, Save (was Save settings) and the light/dark button. Launch game moved to the Home tab.
 
 ### Tests
 - New `tests/test_game_settings.py`: reading and editing `settings.xml` (every option's default passes its own check, ranges, labels, combined choices, nested groups, line endings, backups, broken files never rewritten), the command line, the file checker's report, and the client version and server check against a local port (never printing the address).
+- `tests/test_x11.py`: a window naming the game's PID without its window class doesn't count; X-Resource answers from another PID namespace are ignored.
+- `tests/test_worker.py`: focus is repeated like the helper does; the keyboard grab ends when confirmations stop for over a second and comes back after.
+- `tests/test_companion.py`: nested gamescope is never trusted; Gaming Mode is.
 - `tests/test_gui.py`: the Home tab (Launch game there, the setup summary, client and server shown without the address, kept across a theme switch), the Game settings tab (pages, values, toggles, a refused value blocking Apply, applying, page defaults), and the light/dark button.
 
 ## [Patch 4.18] - stricter game window identity and focus checks

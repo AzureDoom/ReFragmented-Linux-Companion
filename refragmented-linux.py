@@ -47,7 +47,7 @@ WORKER_PATH = WORKER_DIR / "input-worker.py"
 WORKER_UDEV_RULE = Path("/etc/udev/rules.d/99-refragmented-worker-uinput.rules")
 WORKER_MODULE_CONF = Path("/etc/modules-load.d/refragmented-uinput.conf")
 WORKER_SCRIPT_NAME = "wayland-worker.sh"
-WORKER_VERSION = "4.18"  # must match WORKER_VERSION inside wayland-worker.sh
+WORKER_VERSION = "4.19"  # must match WORKER_VERSION inside wayland-worker.sh
 WORKER_SCROLL_STEP_PREFIX = "REFRAGMENTED_SCROLL_STEP="  # the worker reports Shift/Ctrl+F9 changes
 WORKER_STARTED_LINE = "REFRAGMENTED_WORKER_STARTED"  # first line of worker 4.15+: sudo has let it start
 WORKER_READY_LINE = "REFRAGMENTED_INPUT_READY"
@@ -1339,6 +1339,19 @@ def os_release_id(path: Path | None = None) -> str:
 
 def is_steamos() -> bool:
     return os_release_id() == "steamos"
+
+
+def gamescope_is_desktop() -> bool:
+    """True when gamescope is the whole session (Steam Deck Gaming Mode), not a window on a desktop."""
+    return "gamescope" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+
+
+def in_nested_gamescope() -> bool:
+    """True when this runs inside a gamescope window on a normal desktop (gamescope -- ...).
+
+    Its XWayland only knows what happens inside that window: whether the window itself is in front
+    of the desktop can't be seen from here, so its focus proves nothing for system-wide input."""
+    return bool(os.environ.get("GAMESCOPE_WAYLAND_DISPLAY")) and not gamescope_is_desktop()
 
 
 def in_gamescope_session() -> bool:
@@ -4238,6 +4251,33 @@ def xres_client_pid(disp, win) -> int | None:
     return None
 
 
+_xres_namespace_cache: dict[int, bool] = {}
+
+
+def xres_shares_pid_namespace(disp) -> bool:
+    """True when the X server's client PIDs are PIDs in this process's own PID namespace.
+
+    X-Resource reports PIDs as the server sees them. When the helper runs in another PID namespace
+    than the X server (a Flatpak, a container, a sandboxed Steam), the same numbers name other
+    processes here, so they prove nothing. The server is asked about this very connection: its
+    answer must be our own PID. Cached per connection.
+    """
+    key = id(disp)
+    if key not in _xres_namespace_cache:
+        same = False
+        try:
+            if disp.has_extension("X-Resource"):
+                from Xlib.ext import res
+                base = disp.display.info.resource_id_base
+                reply = disp.res_query_client_ids([{"client": base, "mask": res.LocalClientPIDMask}])
+                same = any(item.spec.mask == res.LocalClientPIDMask and len(item.value)
+                           and int(item.value[0]) == os.getpid() for item in reply.ids)
+        except Exception:  # no answer means no proof
+            same = False
+        _xres_namespace_cache[key] = same
+    return _xres_namespace_cache[key]
+
+
 def _innermost_pid(pid: int) -> int | None:
     """The process's PID inside its own PID namespace (NSpid's last entry), when that differs."""
     try:
@@ -4296,12 +4336,13 @@ def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
     """True only for a window of our game client in the selected prefix (fails closed).
 
     Nothing counts while no game process of the selected prefix runs. Where the X server reports
-    which process created the window (X-Resource), that process must be one of game_pids. A
-    window naming a host PID (_NET_WM_PID) must name one of game_pids, and its WM_CLASS must not
-    name another program. A window naming a game process's PID inside a container also needs a
-    WM_CLASS that is exactly the game client's: such a PID is only a number that other containers
-    reuse, and --title alone is never enough for it. Any other PID, or anything ambiguous, doesn't
-    count. Only a window without a PID is matched by WM_CLASS or --title.
+    which process created the window (X-Resource) and shares this process's PID namespace, that
+    process must be one of game_pids. Otherwise a window naming a PID (_NET_WM_PID) must name one
+    of game_pids AND have a WM_CLASS that is exactly the game client's: the PID is only a number
+    the program wrote itself, and a program in another PID namespace (a Flatpak app, a container)
+    can have the same number as a game process here. A PID that is both a host PID and a
+    container PID of the game is ambiguous and needs the same. --title alone is never enough for
+    a window with a PID. Only a window without a PID is matched by WM_CLASS or --title.
     """
     if not game_pids:
         return False
@@ -4311,17 +4352,14 @@ def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
     pids = game_window_pids(game_pids)
     wm_class = window_wm_class(win)
     pid = window_pid(disp, win)
-    owner = xres_client_pid(disp, win)
+    owner = xres_client_pid(disp, win) if xres_shares_pid_namespace(disp) else None
     if owner is not None and Path(f"/proc/{owner}").exists():
         # The server's answer is authoritative; _NET_WM_PID, if any, must agree with it.
         if owner not in pids.host or wm_class_contradicts_game(wm_class):
             return False
         return pid is None or pid == owner or owner in pids.inner.get(pid, ())
     if pid is not None:
-        in_host, in_inner = pid in pids.host, pid in pids.inner
-        if in_host and not in_inner:
-            return not wm_class_contradicts_game(wm_class)
-        if in_inner:  # (or both: a local PID that equals a host one is ambiguous too)
+        if pid in pids.host or pid in pids.inner:
             return wm_class_is_game(wm_class)
         return False  # another program on this system, or an unknown PID from another namespace
     if title and title.lower() in window_title:
@@ -4361,6 +4399,12 @@ UNVERIFIED_FOCUS_WARNING = (
     "the helper can't verify that the game has focus. Mouse look, key blocking and the helper's key "
     "presses stay off here, rather than trusting XWayland's keyboard focus, which can stay on the game "
     "while another program is in front. They work in an X11 session or in gamescope (Gaming Mode).")
+
+
+NESTED_GAMESCOPE_WARNING = (
+    "Warning: the helper runs inside a gamescope window on your desktop, so it can't see whether that "
+    "window is in front. The Wayland worker's mouse look and key blocking reach every program, so they "
+    "stay off here. Start the game without gamescope, or use Gaming Mode.")
 
 
 class FocusCheck(NamedTuple):
@@ -5401,7 +5445,10 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
         # The worker grabs the keyboard and mouse and types through uinput, which reaches whatever
         # window is really in front, so focus is checked strictly: the desktop's active window must
         # be the game. Only gamescope, which shows one program at a time, trusts the X input focus.
-        trust_input_focus = in_gamescope_session()
+        trust_input_focus = gamescope_is_desktop()
+        nested = in_nested_gamescope()
+        if nested:
+            print(NESTED_GAMESCOPE_WARNING, flush=True)
         unverified_warned = False
         while True:
             if ctx.exited.is_set():
@@ -5416,7 +5463,7 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
                 next_pid_scan = now + 1.0
                 game_pids = find_game_pids(ctx.matcher)
             focused = False
-            if game_pids:
+            if game_pids and not nested:
                 check = check_game_focus(x11_disp, game_pids, settings.title, trust_input_focus, strict=True)
                 focused = check.window is not None
                 if not check.verifiable and not unverified_warned:
