@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-GUI_VERSION = "4.23"
+GUI_VERSION = "4.23.1"
 COMPANION_NAME = "refragmented-linux.py"
 
 TK_MISSING_HELP = (
@@ -3307,7 +3307,20 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
 
     root = tk.Tk(className="refragmented-settings")
     plain_glyphs_if_needed(tk, root)
+    with contextlib.suppress(tk.TclError, OSError):  # the window's icon, when the image is next to the companion
+        icon_file = companion.parent / "refragmented.png"
+        if icon_file.is_file():
+            icon = tk.PhotoImage(file=str(icon_file))
+            factor = max(1, icon.width() // 128)
+            root.icon_image = icon.subsample(factor, factor) if factor > 1 else icon
+            root.iconphoto(True, root.icon_image)
     app = App(root)
+    with contextlib.suppress(OSError, rf.ToolError, AttributeError):
+        repaired = rf.refresh_appimage_shortcuts()
+        if repaired:
+            app.log("Your game shortcuts started this AppImage's settings window instead of the game (made by "
+                    "4.23). They now start the game; try the shortcut again. Updated: "
+                    + ", ".join(str(p) for p in repaired), "note")
     run_gui.app = app  # for tests
     if os.environ.get("REFRAGMENTED_GUI_TEST"):
         app._test_mode = True

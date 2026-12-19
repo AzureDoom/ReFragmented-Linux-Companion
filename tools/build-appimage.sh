@@ -62,11 +62,17 @@ Categories=Game;
 DESKTOP
 cat > "$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
-# No options, or --gui: the settings window. Any other options: the companion's command line.
+# No options, or --gui: the settings window. --cli, or any other options: the companion's command line
+# (--cli with nothing after it starts the game, like python3 refragmented-linux.py).
 HERE=$(dirname "$(readlink -f "$0")")
 export APPDIR="${APPDIR:-$HERE}"
 PY="$HERE/usr/python/bin/python3"
 SHARE="$HERE/usr/share/refragmented"
+# A launcher wrapper from 4.23 starts the AppImage with no options and REFRAGMENTED_LOG_ONLY set when no
+# terminal is used: that means the game, not the window.
+if [ "$#" -eq 0 ] && [ -n "${REFRAGMENTED_LOG_ONLY:-}" ]; then
+    set -- --cli
+fi
 if [ "$#" -eq 0 ] || [ "$1" = "--gui" ]; then
     [ "$#" -gt 0 ] && shift
     # The window looks best with the system's Tk (it draws with your desktop fonts). Use the system
@@ -80,6 +86,7 @@ if [ "$#" -eq 0 ] || [ "$1" = "--gui" ]; then
     [ -n "${REFRAGMENTED_BUNDLED_TK:-}" ] && GUI_PY="$PY"
     exec "$GUI_PY" -I "$SHARE/refragmented-gui.py" --companion "$SHARE/refragmented-linux.py" "$@"
 fi
+[ "$1" = "--cli" ] && shift
 exec "$PY" -I "$SHARE/refragmented-linux.py" "$@"
 APPRUN
 chmod 0755 "$APPDIR/AppRun"

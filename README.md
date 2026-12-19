@@ -93,13 +93,13 @@ If the installation check fails, the companion prints setup commands for your ru
 `ReFragmented-Companion-<version>-x86_64.AppImage` holds the companion, the settings window, the Wayland worker's installer, and its own Python 3.12 with Tk and python-xlib. Make it executable and run it:
 
 ```bash
-chmod +x ReFragmented-Companion-4.23-x86_64.AppImage
-./ReFragmented-Companion-4.23-x86_64.AppImage                 # the settings window
-./ReFragmented-Companion-4.23-x86_64.AppImage --help          # any other option: the companion's command line
-./ReFragmented-Companion-4.23-x86_64.AppImage --first-run     # set everything up
+chmod +x ReFragmented-Companion-4.23.1-x86_64.AppImage
+./ReFragmented-Companion-4.23.1-x86_64.AppImage                 # the settings window
+./ReFragmented-Companion-4.23.1-x86_64.AppImage --help          # any other option: the companion's command line
+./ReFragmented-Companion-4.23.1-x86_64.AppImage --first-run     # set everything up
 ```
 
-- With no options (or `--gui`) it opens the settings window; any other options go to the companion, exactly like `python3 refragmented-linux.py`. Shortcuts, the launcher wrapper and the Steam shortcut start the AppImage itself, so keep it in a fixed place (for example `~/Applications`) and create the shortcuts again if you move it.
+- With no options (or `--gui`) it opens the settings window; any other options go to the companion, exactly like `python3 refragmented-linux.py`. `--cli` always means the companion: `./ReFragmented-Companion-…AppImage --cli` on its own starts the game. Shortcuts, the launcher wrapper and the Steam shortcut start the AppImage itself, so keep it in a fixed place (for example `~/Applications`) and create the shortcuts again if you move it.
 - The window uses your system's Python and Tk when they are there (3.10 or newer with tkinter), so it draws with your desktop's fonts; otherwise the AppImage's own Tk, which uses plain X fonts and shows simple text in place of symbols.
 - The Wayland worker is installed from the AppImage the same way (`--reinstall-worker`). It is copied out first, because root can't read inside the AppImage, and it still runs with the system's `/usr/bin/python3` and python3-evdev.
 - Needs FUSE 2 (`libfuse2`) on most distributions. Without it, run `./ReFragmented-Companion-…AppImage --appimage-extract-and-run`, or set `APPIMAGE_EXTRACT_AND_RUN=1`.

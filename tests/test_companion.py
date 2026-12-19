@@ -1189,6 +1189,32 @@ check("bindings: X11 off, Wayland on", not rf.input_enabled(s_off, "x11") and rf
 a = P.parse_args(["--no-wayland-input", "--no-x11-input"])
 check("bindings: CLI flags", a.wayland_input is False and a.x11_input is False)
 
+# AppImage: commands and the launcher wrapper pass --cli, or the AppImage would open the settings window.
+_img = HOME / "RF.AppImage"; _img.write_bytes(b"\x7fELF")
+_wr = rf.build_wrapper_script(rf.companion_path(), [], rf.CONFIG_PATH, _img)
+check("appimage: the wrapper starts the companion (--cli), never the settings window",
+      '"$COMPANION" --cli' in _wr and 'python3 "$COMPANION"' not in _wr)
+_real_ai = rf.appimage_path
+rf.appimage_path = lambda: _img
+check("appimage: commands the window runs pass --cli", rf.self_argv("--check-only") == (str(_img), "--cli", "--check-only")
+      and rf.self_argv() == (str(_img), "--cli") and "--cli" in rf.companion_command("--install-dotnet48"))
+# Old (4.23) wrappers that start an AppImage with no options are repaired when an AppImage runs.
+rf.WRAPPER_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+_old = rf.build_wrapper_script(rf.companion_path(), ["--sensitivity", "2"], rf.CONFIG_PATH, HOME / "Old-4.23.AppImage")
+_old = _old.replace('"$COMPANION" --cli', '"$COMPANION"')
+rf.WRAPPER_SCRIPT.write_text(_old)
+_fixed = rf.refresh_appimage_shortcuts()
+_new = rf.WRAPPER_SCRIPT.read_text()
+check("appimage: an old wrapper is repaired for this AppImage, keeping its options",
+      rf.WRAPPER_SCRIPT in _fixed and '"$COMPANION" --cli' in _new and f"COMPANION={_img}" in _new
+      and "--sensitivity 2" in _new, _new[:300])
+check("appimage: a current wrapper is left alone", rf.refresh_appimage_shortcuts() == [])
+rf.WRAPPER_SCRIPT.write_text(rf.build_wrapper_script(rf.companion_path(), [], rf.CONFIG_PATH))
+check("appimage: a wrapper for the plain scripts is left alone", rf.refresh_appimage_shortcuts() == [])
+rf.WRAPPER_SCRIPT.unlink()
+rf.appimage_path = _real_ai
+check("appimage: nothing to repair outside an AppImage", rf.refresh_appimage_shortcuts() == [])
+
 # Cleanup leftovers: whatever stays is listed with how to remove it.
 (rf.CONFIG_DIR).mkdir(parents=True, exist_ok=True); (rf.CONFIG_DIR / "notes.txt").write_text("mine")
 left = rf.cleanup_leftovers(HOME / "no-steam")

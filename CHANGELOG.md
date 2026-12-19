@@ -2,6 +2,18 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.23.1] - the AppImage starts the game again
+
+### Fixed
+- **The AppImage didn't start the game (or ChaosGate).** With no options the AppImage opens the settings window, and that is what the launcher wrapper, the game shortcuts, the Steam shortcut and the window's **Launch game** got: they ran the AppImage with no options, so another settings window opened instead of the game. They now pass `--cli`, which always runs the companion (`--cli` alone starts the game, like `python3 refragmented-linux.py`). Shortcuts made by 4.23 are repaired by themselves: whenever the new AppImage runs (its window or any command) it rewrites a launcher wrapper that started an AppImage without `--cli`, keeping its options, and the game and settings menu entries; and when such a wrapper starts the AppImage without a terminal, the AppImage starts the game instead of the window. The plain scripts were not affected.
+- The setup instructions printed for a missing game suggest `--install-dotnet48` for .NET 4.8.
+
+### Changed
+- New icon (1024 × 1024, unchanged from the artwork) for the AppImage, the shortcuts and the settings window.
+
+### Tests
+- `test_companion.py`: the wrapper and the window's commands pass `--cli` to the AppImage; old wrappers are repaired, current ones and the plain scripts' are left alone.
+
 ## [Patch 4.23] - AppImage, first run, .NET 4.8, and a worker locked to you and your game
 
 Built on 4.22-chaosgate.1. Saved settings carry over. **Reinstall the Wayland worker** after updating (the Home tab offers it, or `--reinstall-worker`): its version is now 4.23.

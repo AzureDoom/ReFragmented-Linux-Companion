@@ -52,7 +52,7 @@ WORKER_PATH = WORKER_DIR / "input-worker.py"
 WORKER_UDEV_RULE = Path("/etc/udev/rules.d/99-refragmented-worker-uinput.rules")
 WORKER_MODULE_CONF = Path("/etc/modules-load.d/refragmented-uinput.conf")
 WORKER_SCRIPT_NAME = "wayland-worker.sh"
-VERSION = "4.23"
+VERSION = "4.23.1"
 WORKER_VERSION = "4.23"  # must match WORKER_VERSION inside wayland-worker.sh
 WORKER_SCROLL_STEP_PREFIX = "REFRAGMENTED_SCROLL_STEP="  # the worker reports Shift/Ctrl+F9 changes
 WORKER_STARTED_LINE = "REFRAGMENTED_WORKER_STARTED"  # first line of worker 4.15+: sudo has let it start
@@ -256,7 +256,8 @@ def appimage_path() -> Path | None:
 def self_argv(*args: str) -> tuple[str, ...]:
     """The command that runs this companion again: the AppImage itself, or python3 and this script."""
     image = appimage_path()
-    return (str(image), *args) if image else (sys.executable, str(companion_path()), *args)
+    # --cli: with no other options the AppImage would open the settings window instead of the companion.
+    return (str(image), "--cli", *args) if image else (sys.executable, str(companion_path()), *args)
 
 
 # --- Runners ---
@@ -1659,7 +1660,8 @@ else
 fi
 """
     if appimage is not None:  # the AppImage runs itself; python3 isn't needed
-        script = script.replace('python3 "$COMPANION"', '"$COMPANION"')
+        # --cli: the AppImage opens the settings window when it gets no options.
+        script = script.replace('python3 "$COMPANION"', '"$COMPANION" --cli')
     return script
 
 
@@ -2773,7 +2775,7 @@ def install_command(package: str) -> str:
 def companion_command(*args: str) -> str:
     """The exact command line that runs this companion with these options."""
     image = appimage_path()
-    return shlex.join([str(image), *args] if image else ["python3", str(companion_path()), *args])
+    return shlex.join([str(image), "--cli", *args] if image else ["python3", str(companion_path()), *args])
 
 
 def companion_argv(*args: str) -> tuple[str, ...]:
@@ -2799,6 +2801,48 @@ def xlib_location() -> str | None:
     if spec is None:
         return None
     return str(Path(spec.origin).parent) if spec.origin else "installed"
+
+
+def refresh_appimage_shortcuts() -> list[Path]:
+    """Repair shortcuts an AppImage made before 4.23.1, when this AppImage runs.
+
+    Those launcher wrappers started the AppImage with no options, which opens the settings window
+    instead of the game. The wrapper (keeping its options) and the .desktop entries that exist are
+    rewritten for this AppImage. A wrapper for the plain scripts, or for another current AppImage
+    that still exists, is left alone. Returns the files rewritten.
+    """
+    image = appimage_path()
+    if image is None or not is_file(WRAPPER_SCRIPT) or is_symlink(WRAPPER_SCRIPT):
+        return []
+    try:
+        text = WRAPPER_SCRIPT.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    target = wrapper_companion()
+    if target is None or not target.name.lower().endswith(".appimage"):
+        return []
+    current = '"$COMPANION" --cli' in text
+    if current and (target == image or is_file(target)):
+        return []
+    match = re.search(r"^EXTRA_ARGS=\((.*)\)$", text, re.MULTILINE)
+    try:
+        extra = shlex.split(match.group(1)) if match else []
+    except ValueError:
+        extra = []
+    companion = companion_path()
+    written = [WRAPPER_SCRIPT]
+    atomic_write_text(WRAPPER_SCRIPT, build_wrapper_script(companion, extra, CONFIG_PATH, image), mode=0o755)
+    game = game_desktop_entry(WRAPPER_SCRIPT, companion)
+    gui = companion.parent / GUI_SCRIPT_NAME
+    for path, content in ((DESKTOP_FILE, game), (Path.home() / "Desktop" / DESKTOP_FILE.name, game),
+                          (SETTINGS_DESKTOP_FILE, settings_desktop_entry(gui, companion, image)),
+                          (Path.home() / "Desktop" / SETTINGS_DESKTOP_FILE.name,
+                           settings_desktop_entry(gui, companion, image))):
+        if is_file(path) and not is_symlink(path):
+            atomic_write_text(path, content, mode=0o755)
+            written.append(path)
+    refresh_desktop_database()
+    return written
 
 
 def wrapper_companion(wrapper: Path = WRAPPER_SCRIPT) -> Path | None:
@@ -3429,7 +3473,7 @@ def setup_help(runner: Runner | None, prefix: Path, compat_data_dir: Path, insta
         copy_lines()
         print("# If this is a new Wine prefix, initialize it with wineboot -u.")
         print("# The launcher is a .NET Framework 4.8 program. If it does not open, install .NET 4.8:")
-        print(f"WINEPREFIX={q(str(prefix))} winetricks -q dotnet48")
+        print(f"{companion_command('--install-dotnet48')}   # or: WINEPREFIX={q(str(prefix))} winetricks -q dotnet48")
         print("# Retain your working launcher configuration when copying the game.")
         print(f"cd {q(str(install))}")
         print(f'{q(str(runner.executable)) if runner else "wine"} "{launcher}"')
@@ -7502,6 +7546,9 @@ def with_steam_root(runner: Runner | None, steam_path: Path | None) -> Runner | 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    with contextlib.suppress(OSError, ToolError):
+        for path in refresh_appimage_shortcuts():
+            print(f"Updated for this AppImage: {path}", flush=True)
     exclusive = [f for f in ("cleanup", "remove_shortcuts", "create_shortcuts", "reinstall_worker", "remove_passwordless",
                              "create_shortcut", "remove_shortcut", "list_shortcuts",
                              "show_defaults", "clear_defaults", "list_runners", "bind", "install_xlib",
