@@ -392,31 +392,6 @@ check("strict focus: a quick return keeps mouse look on, with the grab back",
       "l" in back_keys and "lost focus" not in strict_out and "_NET_ACTIVE_WINDOW" not in strict_out)
 if not free_while_away or "l" not in back_keys: print(strict_out, back_keys)
 
-# --probe-keys watch: taps each key into the focused game window only, and waits while it is not focused.
-import io, contextlib
-pwin = rec_window("Epitaph", ("epitaph.exe", "Epitaph.exe"), size=300)
-other = make("not the game", ("x", "y"))
-got.clear()
-rf.PROBE_GAP = 0.2
-pdata = {"controller": {}, "keys": {}}
-probe_out = io.StringIO()
-def focus_game_later():
-    time.sleep(1.2)
-    pwin.set_input_focus(X.RevertToParent, X.CurrentTime); d.sync()
-threading.Thread(target=focus_game_later, daemon=True).start()
-started = time.monotonic()
-old_stdin = sys.stdin; sys.stdin = open(os.devnull)
-try:
-    with contextlib.redirect_stdout(probe_out):
-        rf.probe_watch(pdata, ["q", "escape", "shift_l"], argparse.Namespace(title=None), Path(tempfile.gettempdir()) / "rf-probe-test.json")
-finally:
-    sys.stdin = old_stdin
-time.sleep(0.4)
-check("probe watch: waits until the game window has focus", time.monotonic() - started >= 1.2 and "paused" in probe_out.getvalue())
-want = ["q", "\x1b", None]  # keysym_to_string: Escape is its character, Shift has none
-check("probe watch: sends each key once to the game window", got == want)
-if got != want: print(got, probe_out.getvalue())
-
 fake_game.kill(); other_game.kill(); recorder.kill()
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

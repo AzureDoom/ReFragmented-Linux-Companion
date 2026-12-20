@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-GUI_VERSION = "4.23.1"
+GUI_VERSION = "4.23.2"
 COMPANION_NAME = "refragmented-linux.py"
 
 TK_MISSING_HELP = (

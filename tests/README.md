@@ -99,7 +99,6 @@ It checks:
 - **X-Resource:** a stand-in game process (a Python recorder with `Epitaph.exe` on its command line) creates the windows the helper must accept. The server names it as their creator; its window counts, but not with a disagreeing `_NET_WM_PID`, and windows this test creates itself never count, whatever PID, WM_CLASS or title they claim. Skipped if the server doesn't report client PIDs. The server must name this test's own connection with this process's PID before its answers count; when it seemingly doesn't (as from another PID namespace), they are ignored and the window needs the game's WM_CLASS.
 - **Blocking limits:** the helper's L reaches the game while a real blocked I is held (and the I doesn't), and a key grabbed by another program is reported as partial blocking.
 - **Shoulder buttons:** a key bound to `l1` makes the helper press `Q`, even with `--block-real-keys always`.
-- **`--probe-keys watch`:** waits until the game window has focus, then taps each key (including Escape and Shift) once into it.
 
 If python-xlib was installed with `--install-xlib` (as on a Steam Deck, where there is no system package), the test finds that copy too.
 

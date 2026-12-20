@@ -2,6 +2,16 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.23.2] - key probe: you press every key
+
+Server rules check (Re-Epitaph modding rules: nothing may play for the player). Saved settings carry over. The Wayland worker is unchanged (still 4.23).
+
+### Removed
+- **`--probe-keys watch`.** It tapped one key into the game every 4 seconds with nobody pressing anything, while you were logged in, which is input the player didn't make. `--probe-keys ask` (the default) stays: you press every key yourself and type what it did. `results` and `reset` are unchanged, and results already saved by watch mode still show. The keys it was used to find are already built in.
+
+### Tests
+- `test_x11.py`: the watch-mode test is gone with the mode.
+
 ## [Patch 4.23.1] - the AppImage starts the game again
 
 ### Fixed

@@ -52,7 +52,7 @@ WORKER_PATH = WORKER_DIR / "input-worker.py"
 WORKER_UDEV_RULE = Path("/etc/udev/rules.d/99-refragmented-worker-uinput.rules")
 WORKER_MODULE_CONF = Path("/etc/modules-load.d/refragmented-uinput.conf")
 WORKER_SCRIPT_NAME = "wayland-worker.sh"
-VERSION = "4.23.1"
+VERSION = "4.23.2"
 WORKER_VERSION = "4.23"  # must match WORKER_VERSION inside wayland-worker.sh
 WORKER_SCROLL_STEP_PREFIX = "REFRAGMENTED_SCROLL_STEP="  # the worker reports Shift/Ctrl+F9 changes
 WORKER_STARTED_LINE = "REFRAGMENTED_WORKER_STARTED"  # first line of worker 4.15+: sudo has let it start
@@ -1113,20 +1113,18 @@ def handle_reset_bindings(actions: list[str]) -> None:
 #
 # The game's keyboard keys for R1/R2/R3/L1/L2/L3/Start/Select are not stored in any file, so they
 # are found by trying keys one at a time. "ask" mode: you press each controller button and each
-# keyboard key yourself and say what happened. "watch" mode: the probe taps one key at a time
-# into the focused game window (X11/XWayland) while you watch. Results go to PROBE_PATH.
+# keyboard key yourself and say what happened. The probe never presses keys itself: everything
+# that reaches the game is pressed by you (server rule: nothing plays for the player). Results go to
+# PROBE_PATH.
 
 PROBE_PATH = CONFIG_DIR / "key-probe.json"
-PROBE_MODES = ("ask", "watch", "results", "reset")
+PROBE_MODES = ("ask", "results", "reset")
 PROBE_BUTTONS = ("r1", "r2", "r3", "l1", "l2", "l3", "start", "select")
 PROBE_EXTRA_KEYS = {  # probed only: never offered as bindings
     "escape": "Escape", "shift_l": "Shift_L", "shift_r": "Shift_R",
     "ctrl_l": "Control_L", "ctrl_r": "Control_R",
 }
 PROBE_LAUNCH_LOG = WRAPPER_DIR / "probe-launch.log"  # output of a game started by the probe
-PROBE_SETTLE = 3.0  # seconds the game must have focus before watch mode sends its first key
-PROBE_TAP = 0.15  # seconds a key is held in watch mode
-PROBE_GAP = 4.0  # seconds between keys in watch mode
 
 
 def probe_candidates(bindings: dict[str, tuple[str, ...]]) -> tuple[list[str], list[str]]:
@@ -1181,7 +1179,7 @@ def probe_matches(data: dict) -> dict[str, list[str]]:
 def print_probe_results(data: dict, path: Path = PROBE_PATH) -> None:
     print(f"Key probe results ({path}):")
     if not data["controller"] and not data["keys"]:
-        print("  nothing recorded yet. Run --probe-keys ask (or watch).")
+        print("  nothing recorded yet. Run --probe-keys ask.")
         return
     if data["controller"]:
         print("\nController buttons:")
@@ -1236,81 +1234,6 @@ def probe_ask(data: dict, keys: list[str], path: Path = PROBE_PATH) -> None:
         save_probe(data, path)
 
 
-def probe_watch(data: dict, keys: list[str], args: argparse.Namespace, path: Path = PROBE_PATH) -> None:
-    X, XK, display, xtest = import_xlib()
-    try:
-        d = open_display(display)
-    except Exception as exc:
-        fail(f"Cannot connect to X11: {exc}. Watch mode needs X11 or XWayland; use --probe-keys ask instead.")
-    if not d.has_extension("XTEST"):
-        fail("The X11 server does not support XTEST; use --probe-keys ask instead.")
-    todo = [k for k in keys if k not in data["keys"]]
-    trust_focus = in_gamescope_session() or detect_session() != "wayland"
-    print(f"Watch mode: {len(todo)} keys, one tap every {PROBE_GAP:g} s while the game window has focus.\n"
-          "Put this terminal beside the game window and click the game to start (the first key comes "
-          f"{PROBE_SETTLE:g} s later). Click anywhere else to pause. Ctrl+C stops; after it you can note what any key did.\n")
-    sent: list[str] = []
-    paused_note = unverified_warned = False
-    focused_since = 0.0  # when the game window last gained focus
-    try:
-        for n, key in enumerate(todo, 1):
-            code = d.keysym_to_keycode(XK.string_to_keysym(probe_keysym(key)))
-            if not code:
-                print(f"  [{n}/{len(todo)}] {key.upper()}: not on this keyboard layout, skipped", flush=True)
-                continue
-            while True:
-                pids = {int(e.name) for e in _own_processes()
-                        if any(_win_basename(a) in GAME_EXE_NAMES for a in _proc_cmdline(e))}
-                check = check_game_focus(d, pids, args.title, trust_focus, strict=not trust_focus)
-                if not check.verifiable and not unverified_warned:
-                    unverified_warned = True
-                    print(UNVERIFIED_FOCUS_WARNING, flush=True)
-                if check.window is not None:
-                    if not focused_since:
-                        focused_since = time.monotonic()
-                        if not sent:
-                            print(f"  game focused: first key in {PROBE_SETTLE:g} s", flush=True)
-                    if sent or time.monotonic() - focused_since >= PROBE_SETTLE:
-                        break
-                    time.sleep(0.1)
-                    continue
-                focused_since = 0.0
-                if not paused_note:
-                    print("  (paused: the game window does not have focus)", flush=True)
-                    paused_note = True
-                time.sleep(0.5)
-            paused_note = False
-            print(f"  [{n}/{len(todo)}] sending {key.upper()} now", flush=True)
-            xtest.fake_input(d, X.KeyPress, code)
-            d.sync()
-            time.sleep(PROBE_TAP)
-            xtest.fake_input(d, X.KeyRelease, code)
-            d.sync()
-            sent.append(key)
-            time.sleep(PROBE_GAP)
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        d.close()
-    if not sent or not sys.stdin.isatty():
-        return
-    print("\nWhich keys did something? Type KEY=what happened (for example q=opens map), one per line; "
-          "an empty line finishes. Keys you don't name are saved as 'nothing'.")
-    for key in sent:
-        data["keys"].setdefault(key, "")
-    while True:
-        line = _ask("  > ")
-        if not line:
-            break
-        key, sep, effect = line.partition("=")
-        key = key.strip().lower()
-        if not sep or key not in sent:
-            print(f"    use KEY=effect with one of the keys sent: {', '.join(sent)}")
-            continue
-        data["keys"][key] = effect.strip()
-    save_probe(data, path)
-
-
 def game_is_running() -> bool:
     """True while our game client or its launcher runs (any prefix)."""
     names = GAME_EXE_NAMES | {name.lower() for name in LAUNCHER_EXES}
@@ -1361,14 +1284,11 @@ def handle_probe_keys(args: argparse.Namespace) -> int:
     if skipped:
         print(f"Skipped because the helper uses them for its own bindings: {', '.join(skipped)} "
               "(probe them with the helper stopped, or after --reset-bindings).")
-    if mode == "ask" and not sys.stdin.isatty():
+    if not sys.stdin.isatty():
         fail("--probe-keys ask needs a terminal to type answers in.")
-    if sys.stdin.isatty() and not probe_wait_until_ready():
+    if not probe_wait_until_ready():
         return 0
-    if mode == "ask":
-        probe_ask(data, keys)
-    else:
-        probe_watch(data, keys, args)
+    probe_ask(data, keys)
     print()
     print_probe_results(data)
     return 0
@@ -7223,8 +7143,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="With --cleanup, confirm in advance instead of asking (for scripts and the GUI)")
     tools.add_argument("--probe-keys", nargs="?", const="ask", choices=PROBE_MODES, default=None,
                        help="Find the game's keyboard keys for controller buttons (R1-R3, L1-L3, Start, "
-                            "Select) one key at a time: ask (you press, default), watch (taps keys into "
-                            "the focused game window, X11/XWayland), results, reset")
+                            "Select) one key at a time: ask (you press each key, default), results, reset")
     tools.add_argument("--first-run", action="store_true",
                        help="Set everything up, step by step: runner, prefix, game files, .NET Framework 4.8, "
                             "python-xlib or the Wayland worker, ChaosGate when chosen, shortcuts and saved "

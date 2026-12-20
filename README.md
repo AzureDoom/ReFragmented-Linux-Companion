@@ -93,10 +93,10 @@ If the installation check fails, the companion prints setup commands for your ru
 `ReFragmented-Companion-<version>-x86_64.AppImage` holds the companion, the settings window, the Wayland worker's installer, and its own Python 3.12 with Tk and python-xlib. Make it executable and run it:
 
 ```bash
-chmod +x ReFragmented-Companion-4.23.1-x86_64.AppImage
-./ReFragmented-Companion-4.23.1-x86_64.AppImage                 # the settings window
-./ReFragmented-Companion-4.23.1-x86_64.AppImage --help          # any other option: the companion's command line
-./ReFragmented-Companion-4.23.1-x86_64.AppImage --first-run     # set everything up
+chmod +x ReFragmented-Companion-4.23.2-x86_64.AppImage
+./ReFragmented-Companion-4.23.2-x86_64.AppImage                 # the settings window
+./ReFragmented-Companion-4.23.2-x86_64.AppImage --help          # any other option: the companion's command line
+./ReFragmented-Companion-4.23.2-x86_64.AppImage --first-run     # set everything up
 ```
 
 - With no options (or `--gui`) it opens the settings window; any other options go to the companion, exactly like `python3 refragmented-linux.py`. `--cli` always means the companion: `./ReFragmented-Companion-…AppImage --cli` on its own starts the game. Shortcuts, the launcher wrapper and the Steam shortcut start the AppImage itself, so keep it in a fixed place (for example `~/Applications`) and create the shortcuts again if you move it.
@@ -278,7 +278,6 @@ When each input works:
 | Mouse look, scroll zoom, face buttons, `--bind` | Yes | Yes | Yes |
 | L1, R1, L2, R2, L3, R3 actions | Yes | Yes (worker 4.14) | Yes |
 | Several keyboards and mice, unplugging while a key is held | Yes | Yes (worker 4.15) | Yes |
-| `--probe-keys watch` (`ask` works everywhere) | Yes | Yes, for the game under XWayland | Yes |
 | Held camera keys (`--camera-keys hold`, default) | Yes | Yes (worker 4.11) | Yes |
 | `--block-real-keys` | Yes | Yes | Yes |
 | `--game-camera-speed` | Yes | Yes | Yes |
@@ -350,12 +349,11 @@ The game keeps its keyboard keys in its code, not in a settings file, so the too
 
 ```bash
 python3 refragmented-linux.py --probe-keys ask      # you press each key; works on X11 and Wayland
-python3 refragmented-linux.py --probe-keys watch    # taps the keys for you (X11 / XWayland)
 python3 refragmented-linux.py --probe-keys results  # show what was recorded, matched to controller buttons
 python3 refragmented-linux.py --probe-keys reset    # start over
 ```
 
-If the game isn't running, the probe offers to start it, then waits until you press Enter, so you can log in first. `ask` mode has you press each controller button (R1-R3, L1-L3, Start, Select) and type what it did, then names one keyboard key at a time; press it in game and type what happened (Enter alone: nothing). Answers are saved as you go in `~/.config/refragmented-linux/key-probe.json`, and running it again carries on. `watch` mode taps one key every 4 seconds while the game window has focus; click anywhere else to pause. Keys the game is known to use, and keys your bindings use, are skipped.
+If the game isn't running, the probe offers to start it, then waits until you press Enter, so you can log in first. `ask` mode has you press each controller button (R1-R3, L1-L3, Start, Select) and type what it did, then names one keyboard key at a time; press it in game and type what happened (Enter alone: nothing). Answers are saved as you go in `~/.config/refragmented-linux/key-probe.json`, and running it again carries on. The probe never presses keys itself: you press every key, so nothing reaches the game that you didn't press (the server's rule against automation). The `watch` mode of earlier versions, which tapped keys into the game for you, was removed in 4.23.2. Keys the game is known to use, and keys your bindings use, are skipped.
 - An invalid saved binding is ignored with a warning, and saved bindings that conflict fall back to the defaults.
 
 ## Saved defaults
@@ -703,7 +701,7 @@ Options in the first sixteen rows (`--sensitivity` to `--install-dir`) are remem
 | `--check-update` / `--update` | AppImage only: show whether a newer release exists / install it now, then exit | |
 | `--cleanup` | After confirmation, uninstall the worker and remove `config.json`, all shortcuts, the launch logs, and python-xlib from `--install-xlib` | |
 | `--yes` | With `--cleanup`, confirm in advance instead of asking (for scripts and the settings window) | |
-| `--probe-keys [MODE]` | Find the game's keys one key at a time: `ask` (default), `watch`, `results`, `reset`; see [Finding the game's keys](#finding-the-games-keys---probe-keys) | |
+| `--probe-keys [MODE]` | Find the game's keys one key at a time: `ask` (default), `results`, `reset`; see [Finding the game's keys](#finding-the-games-keys---probe-keys) | |
 | `--check-files` | Report on every file the toolkit uses or creates and on what each input backend needs, with a fix for each problem; changes nothing; exit status 1 if something is wrong | |
 | `--game-settings` | Print every setting in the game's `settings.xml`, with its default | |
 | `--set-game-setting KEY=VALUE` | Change one of the game's settings (repeatable); `default` resets it; refused while the game runs. See [The game's own settings](#the-games-own-settings) | |
