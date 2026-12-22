@@ -52,7 +52,7 @@ WORKER_PATH = WORKER_DIR / "input-worker.py"
 WORKER_UDEV_RULE = Path("/etc/udev/rules.d/99-refragmented-worker-uinput.rules")
 WORKER_MODULE_CONF = Path("/etc/modules-load.d/refragmented-uinput.conf")
 WORKER_SCRIPT_NAME = "wayland-worker.sh"
-VERSION = "4.23.2"
+VERSION = "4.24.0"
 WORKER_VERSION = "4.23"  # must match WORKER_VERSION inside wayland-worker.sh
 WORKER_SCROLL_STEP_PREFIX = "REFRAGMENTED_SCROLL_STEP="  # the worker reports Shift/Ctrl+F9 changes
 WORKER_STARTED_LINE = "REFRAGMENTED_WORKER_STARTED"  # first line of worker 4.15+: sudo has let it start
@@ -4672,6 +4672,357 @@ def chaosgate_ultrawide(home: Path) -> bool:
     return (ini_value(home / "overlay.ini", "ultrawide", "enabled") or "") == "1"
 
 
+# ---- Xero's ChaosGate mods (UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields) and the Core Pack ----------
+# The mods are installed and updated in game (Insert) from XERO_MODS_REPO's lists; the helper links to their settings
+# and readmes, backs their settings up, resets them, and opens their on-screen editors: it writes
+# data/pluginConfigs/<Mod>/companion-command.json, which a running mod reads within a second and deletes (nothing is
+# typed into the game). The Core Pack swaps two ChaosGate files the way the pack's own install-core.sh does: only over
+# the exact files it was built for, with the originals kept in <ChaosGate>/data/core-pack/backup-<version>.
+XERO_MODS_REPO = "XeroOmega/ChaosGateMods-repo"
+XERO_MODS_RAW = f"https://raw.githubusercontent.com/{XERO_MODS_REPO}/main/"
+XERO_MODS_LISTS = (XERO_MODS_RAW + "repo.json", XERO_MODS_RAW + "repo-core.json")
+CORE_PACK_INDEX = XERO_MODS_RAW + "core/index.json"
+CORE_PACK_ZIP_MAX = 32 * 1024 * 1024
+CORE_PACK_FILES = ("overlay/chaosgate_overlay.dll", "framework/ChaosGate.Framework.dll")
+COMPANION_COMMAND_FILE = "companion-command.json"
+MOD_ACTIONS = ("settings", "docs", "backup", "reset", "editor", "editor-open", "editor-close")
+MOD_COMMANDS = ("ToggleEditor", "OpenEditor", "CloseEditor", "ResetLayout")
+
+
+@dataclass(frozen=True)
+class XeroMod:
+    name: str
+    display: str
+    # The on-screen editor's key, or "" when the mod has none.
+    editor: str
+    # The mod reads companion-command.json (open/close its editor, reset while the game runs).
+    commands: bool
+    needs_core: bool
+    # Settings kept in overlay.ini instead of pluginConfigs: (section, keys).
+    ini: tuple[str, tuple[str, ...]] | None = None
+
+    @property
+    def docs(self) -> str:
+        return f"https://github.com/{XERO_MODS_REPO}/blob/main/docs/{self.name}/README.md"
+
+
+XERO_MODS = {m.name.lower(): m for m in (
+    XeroMod("UiSuite", "UI Suite", "", False, False),
+    XeroMod("HudEditor", "HUD Layout Editor", "Ctrl+F7", True, True),
+    XeroMod("VirtualHitboxes", "Virtual Hitboxes", "Ctrl+F6", True, False),
+    XeroMod("SmoothFields", "Smooth Fields", "", False, True, ("smoothfields", ("softness", "taps"))),
+)}
+
+
+def xero_mod(name: str) -> XeroMod:
+    mod = XERO_MODS.get(name.strip().lower())
+    if mod is None:
+        raise ValueError(f"{name}: not one of {', '.join(m.name for m in XERO_MODS.values())}")
+    return mod
+
+
+def mod_config_dir(home: Path, mod: XeroMod) -> Path:
+    return home / "pluginConfigs" / mod.name
+
+
+def chaosgate_running() -> bool:
+    """True while ChaosGate (its launcher or the game through it) runs."""
+    names = {n.lower() for n in CHAOSGATE_EXES}
+    return any(any(_win_basename(arg) in names for arg in _proc_cmdline(entry)) for entry in _own_processes())
+
+
+def send_mod_command(home: Path, mod: XeroMod, command: str) -> Path:
+    """Leave a command for a running mod (it acts within a second and deletes the file, or ignores it after 30 s)."""
+    if not mod.commands:
+        raise ValueError(f"{mod.display} takes no commands from the helper")
+    if command not in MOD_COMMANDS:
+        raise ValueError(f"{command}: use one of {', '.join(MOD_COMMANDS)}")
+    folder = mod_config_dir(home, mod)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / COMPANION_COMMAND_FILE
+    atomic_write_text(path, json.dumps({"Command": command, "Issued": int(time.time() * 1000),
+                                        "Nonce": binascii.hexlify(os.urandom(6)).decode()}) + "\n")
+    return path
+
+
+def backup_mod_settings(home: Path, mod: XeroMod) -> Path:
+    """A zip of the mod's settings (and its overlay.ini keys) in data/companion-backups; returns its path."""
+    folder = mod_config_dir(home, mod)
+    files = [p for p in sorted(folder.rglob("*")) if p.is_file() and not p.is_symlink()
+             and p.name != COMPANION_COMMAND_FILE] if is_dir(folder) else []
+    ini_lines = []
+    if mod.ini:
+        section, keys = mod.ini
+        for key in keys:
+            value = ini_value(home / "overlay.ini", section, key)
+            if value is not None:
+                ini_lines.append(f"{key}={value}")
+    if not files and not ini_lines:
+        raise ValueError(f"{mod.display} has no settings saved yet")
+    out_dir = home / "companion-backups"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{mod.name}-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for p in files:
+            archive.write(p, f"{mod.name}/{p.relative_to(folder).as_posix()}")
+        if ini_lines:
+            archive.writestr("overlay.ini.txt", f"[{mod.ini[0]}]\n" + "\n".join(ini_lines) + "\n")
+    return out
+
+
+def reset_mod_settings(home: Path, mod: XeroMod, running: bool) -> str:
+    """Back the settings up, then put the mod back to its defaults. While the game runs only a mod that takes
+    commands can be reset (it does it itself, after its own copy); otherwise the game must be closed, because a mod
+    writes its settings again when the game exits."""
+    if running:
+        if not mod.commands:
+            raise ValueError(f"close the game first: {mod.display} saves its settings again when the game exits")
+        send_mod_command(home, mod, "ResetLayout")
+        return f"{mod.display} resets its layout now (it keeps a copy of its settings beside them)."
+    backup = backup_mod_settings(home, mod)
+    folder = mod_config_dir(home, mod)
+    removed = 0
+    if is_dir(folder):
+        for p in list(folder.iterdir()):
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".json":
+                p.unlink()
+                removed += 1
+    if mod.ini:
+        section, keys = mod.ini
+        for key in keys:
+            set_ini_value(home / "overlay.ini", section, key, None)
+    return f"{mod.display}: settings back to defaults ({removed} file(s)). Backup: {backup}"
+
+
+@dataclass(frozen=True)
+class ModState:
+    mod: XeroMod
+    installed: bool
+    enabled: bool
+    version: str
+    config: Path
+
+
+def xero_mod_states(folder: Path, home: Path) -> list[ModState]:
+    plugins = {p.name.lower(): p for p in list_chaosgate_plugins(folder, home)}
+    out = []
+    for mod in XERO_MODS.values():
+        p = plugins.get(mod.name.lower())
+        out.append(ModState(mod, bool(p and p.installed), bool(p and p.enabled), p.version if p else "",
+                            mod_config_dir(home, mod)))
+    return out
+
+
+@dataclass(frozen=True)
+class CorePack:
+    version: str
+    chaosgate: str
+    path: str
+    sha256: str
+    # (path with /, vanilla sha256, patched sha256)
+    files: tuple[tuple[str, str, str], ...]
+
+
+def parse_core_index(data: dict) -> list[CorePack]:
+    packs = []
+    for entry in (data.get("Packs") or [])[:50]:
+        if not isinstance(entry, dict):
+            continue
+        rows = []
+        for f in entry.get("Files") or []:
+            if isinstance(f, dict) and all(isinstance(f.get(k), str) for k in ("Path", "Vanilla", "Patched")):
+                rows.append((f["Path"].replace("\\", "/"), f["Vanilla"].lower(), f["Patched"].lower()))
+        path = entry.get("Path")
+        if (rows and isinstance(path, str) and re.fullmatch(r"core/[0-9.]+/[A-Za-z0-9._-]+\.zip", path)
+                and sorted(r[0] for r in rows) == sorted(CORE_PACK_FILES)):
+            packs.append(CorePack(str(entry.get("CorePack", "")), str(entry.get("ChaosGateVersion", "")), path,
+                                  str(entry.get("Sha256", "")).lower(), tuple(rows)))
+    return packs
+
+
+def core_pack_index(fetch=None) -> list[CorePack]:
+    fetch = fetch or download
+    try:
+        data = json.loads(fetch(CORE_PACK_INDEX, 1024 * 1024))
+    except ValueError:
+        raise ToolError("the Core Pack list (core/index.json) isn't valid JSON") from None
+    if not isinstance(data, dict):
+        raise ToolError("the Core Pack list (core/index.json) isn't a JSON object")
+    return parse_core_index(data)
+
+
+def _sha_or_empty(path: Path) -> str:
+    return file_digest(path, "sha256") if is_file(path) else ""
+
+
+def core_pack_state(folder: Path, packs: list[CorePack]) -> tuple[str, CorePack | None]:
+    """("installed", pack) when this pack's files are in, ("vanilla", pack) when the original files it is built for
+    are in, ("unknown", None) otherwise (another ChaosGate version, or files changed by something else)."""
+    now = {f: _sha_or_empty(folder / f) for f in CORE_PACK_FILES}
+    for pack in packs:
+        if all(now[p] == patched for p, _v, patched in pack.files):
+            return "installed", pack
+    for pack in packs:
+        if all(now[p] == vanilla for p, vanilla, _p in pack.files):
+            return "vanilla", pack
+    return "unknown", None
+
+
+def _read_pack_zip(zip_path: Path) -> tuple[zipfile.ZipFile, str, CorePack]:
+    """The pack zip, its top folder and the pack described by its core-files.tsv."""
+    try:
+        archive = zipfile.ZipFile(zip_path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ToolError(f"{zip_path} isn't a usable zip ({exc})") from None
+    try:
+        members = check_zip(archive, 200, 64 * 1024 * 1024)
+    except ValueError as exc:
+        archive.close()
+        raise ToolError(f"refusing the Core Pack zip: {exc}") from None
+    top = _common_top(members)
+    try:
+        tsv = archive.read(top + "core-files.tsv").decode("utf-8")
+    except KeyError:
+        archive.close()
+        raise ToolError("the zip has no core-files.tsv; is it a ChaosGate Mods Core Pack?") from None
+    fields = [line.split("\t") for line in tsv.splitlines() if line.strip()]
+    info = {f[0]: f[1] for f in fields if len(f) == 2}
+    rows = tuple((f[1], f[2].lower(), f[3].lower()) for f in fields if len(f) == 4 and f[0] == "file")
+    if sorted(r[0] for r in rows) != sorted(CORE_PACK_FILES) or not info.get("chaosgate"):
+        archive.close()
+        raise ToolError("the zip's core-files.tsv is missing or damaged; download the pack again")
+    return archive, top, CorePack(info.get("corepack", ""), info["chaosgate"], "", "", rows)
+
+
+def _core_backup(folder: Path, pack: CorePack) -> Path:
+    return folder / "data" / "core-pack" / f"backup-{pack.chaosgate}"
+
+
+def install_core_pack(folder: Path, zip_path: Path | None = None, fetch=None) -> str:
+    """Swap the Core Pack's two files in (and its plugins into plugins-available), as install-core.sh does.
+    Without zip_path, the pack for the files installed now is downloaded from XERO_MODS_REPO and checked against the
+    SHA-256 in its list."""
+    fetch = fetch or download
+    work = Path(tempfile.mkdtemp(prefix="corepack-"))
+    try:
+        if zip_path is None:
+            state, pack = core_pack_state(folder, core_pack_index(fetch))
+            if state == "installed":
+                return f"Core Pack {pack.version} for ChaosGate {pack.chaosgate} is already installed."
+            if pack is None:
+                raise ToolError(f"there's no Core Pack for ChaosGate {chaosgate_version(folder) or 'of this version'} "
+                                "(or its files were changed by something else). Nothing was changed.")
+            if not re.fullmatch(r"[0-9a-f]{64}", pack.sha256):
+                raise ToolError("the Core Pack list gives no SHA-256 for that pack; nothing was changed")
+            zip_path = work / "core-pack.zip"
+            print(f"Downloading Core Pack {pack.version} for ChaosGate {pack.chaosgate}...", flush=True)
+            fetch(XERO_MODS_RAW + pack.path, CORE_PACK_ZIP_MAX, zip_path)
+            if file_digest(zip_path, "sha256") != pack.sha256:
+                raise ToolError("the downloaded Core Pack doesn't match its SHA-256; nothing was changed")
+        archive, top, pack = _read_pack_zip(zip_path)
+        with archive:
+            now = {f: _sha_or_empty(folder / f) for f in CORE_PACK_FILES}
+            if all(now[p] == patched for p, _v, patched in pack.files):
+                return f"Core Pack {pack.version} is already installed."
+            if not all(now[p] == vanilla for p, vanilla, _p in pack.files):
+                raise ToolError(f"this pack is for ChaosGate {pack.chaosgate} and your core files don't match it. If "
+                                "ChaosGate updated, get the Core Pack built for your version. Nothing was changed.")
+            data = {}
+            for p, _v, patched in pack.files:
+                try:
+                    blob = archive.read(f"{top}files/{p}")
+                except KeyError:
+                    raise ToolError(f"{p} is missing from the pack; download it again") from None
+                if hashlib.sha256(blob).hexdigest() != patched:
+                    raise ToolError(f"{p} in this pack is damaged; download it again. Nothing was changed.")
+                data[p] = blob
+            backup = _core_backup(folder, pack)
+            for p, vanilla, _patched in pack.files:
+                dest = backup / p
+                if _sha_or_empty(dest) != vanilla:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(folder / p, dest)
+                if _sha_or_empty(dest) != vanilla:
+                    raise ToolError(f"the backup of {p} could not be written; nothing was changed")
+            done = []
+            for p, _vanilla, patched in pack.files:
+                try:
+                    atomic_write(folder / p, data[p])
+                    ok = _sha_or_empty(folder / p) == patched
+                except OSError:
+                    ok = False
+                if not ok:
+                    for d in done + [p]:
+                        with contextlib.suppress(OSError):
+                            shutil.copyfile(backup / d, folder / d)
+                    raise ToolError(f"{p} did not copy correctly; the original files were put back")
+                done.append(p)
+            shipped = []
+            prefix = top + "plugins-available/"
+            for member in archive.infolist():
+                if member.is_dir() or not member.filename.startswith(prefix):
+                    continue
+                rel = member.filename[len(prefix):]
+                parts = rel.split("/")
+                if len(parts) != 2 or not PLUGIN_NAME.fullmatch(parts[0]) or not parts[1]:
+                    continue  # only <Plugin>/<file>, as the pack ships them
+                dest = folder / "plugins-available" / parts[0] / parts[1]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(dest, archive.read(member))
+                if parts[0] not in shipped:
+                    shipped.append(parts[0])
+        return (f"Core Pack {pack.version} for ChaosGate {pack.chaosgate} installed; the originals are in {backup}. "
+                + (f"In game, press Insert, open All plugins and install {', '.join(shipped)} (or update them from "
+                   "repo-core.json). " if shipped else "")
+                + "Restart the game once so the HUD layout and Smooth Fields hooks go in.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def uninstall_core_pack(folder: Path, packs: list[CorePack]) -> str:
+    """Put the original files back from the backup, only over this pack's own files."""
+    state, pack = core_pack_state(folder, packs)
+    if state == "vanilla":
+        return "The original ChaosGate files are already in place."
+    if state != "installed" or pack is None:
+        raise ToolError("the core files are not a Core Pack's, so they are left alone. Reinstalling ChaosGate also "
+                        "restores them.")
+    backup = _core_backup(folder, pack)
+    for p, vanilla, _patched in pack.files:
+        if _sha_or_empty(backup / p) != vanilla:
+            raise ToolError(f"the backup in {backup} is missing or changed; reinstall the official ChaosGate "
+                            f"{pack.chaosgate}. Nothing was changed.")
+    for p, vanilla, _patched in pack.files:
+        shutil.copyfile(backup / p, folder / p)
+        if _sha_or_empty(folder / p) != vanilla:
+            raise ToolError(f"restoring {p} failed; the backup is still in {backup}")
+    return f"Done: the original ChaosGate {pack.chaosgate} files are back."
+
+
+def xero_mods_report(folder: Path, home: Path, packs: list[CorePack] | None) -> list[str]:
+    """Lines for --mods and the window: each mod, the Core Pack, and the overlay switches ChaosGate keeps."""
+    lines = []
+    for s in xero_mod_states(folder, home):
+        state = ("on" if s.enabled else "off") if s.installed else "not installed"
+        extra = [x for x, on in ((f"editor {s.mod.editor}", bool(s.mod.editor)),
+                                 ("needs the Core Pack", s.mod.needs_core)) if on]
+        lines.append(f"{s.mod.display} {s.version}".rstrip() + f": {state}" + (f" ({', '.join(extra)})" if extra else ""))
+    if packs is None:
+        lines.append("Core Pack: unknown (the list couldn't be fetched)")
+    else:
+        state, pack = core_pack_state(folder, packs)
+        lines.append({"installed": f"Core Pack: {pack.version} for ChaosGate {pack.chaosgate} installed" if pack else "",
+                      "vanilla": f"Core Pack: not installed ({pack.version} for this ChaosGate {pack.chaosgate} is "
+                                 "available)" if pack else "",
+                      "unknown": "Core Pack: none for this ChaosGate version (or its files were changed)"}[state])
+    ini = home / "overlay.ini"
+    for section, what in (("hudlayout", "HUD layout"), ("smoothfields", "Smooth Fields")):
+        on = (ini_value(ini, section, "enabled") or "") == "1"
+        lines.append(f"overlay.ini [{section}] enabled={1 if on else 0} ({what} {'on' if on else 'off'} at the next "
+                     "game start; ChaosGate sets it while a plugin asks)")
+    return lines
+
+
 def _zip_member_problem(info: zipfile.ZipInfo) -> str:
     name = info.filename
     if name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name) or "\\" in name:
@@ -7206,6 +7557,24 @@ def build_parser() -> argparse.ArgumentParser:
                            "texswap.log=on|off")
     gate.add_argument("--chaosgate-keys", action="store_true",
                       help="List the keys that can open the plugin manager, with their Windows key codes")
+    mods = p.add_argument_group("Xero's ChaosGate mods (UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields)")
+    mods.add_argument("--mods", action="store_true",
+                      help="Show the mods, the Core Pack and ChaosGate's HUD layout / Smooth Fields switches")
+    mods.add_argument("--mod", metavar="NAME", default=None,
+                      help="The mod for --mod-action: " + ", ".join(m.name for m in XERO_MODS.values()))
+    mods.add_argument("--mod-action", choices=MOD_ACTIONS, default=None,
+                      help="settings: open its settings folder; docs: open its readme; backup: zip its settings; "
+                           "reset: back up, then defaults (while the game runs only the editors' layouts); "
+                           "editor / editor-open / editor-close: its on-screen editor while the game runs "
+                           "(HudEditor, VirtualHitboxes)")
+    mods.add_argument("--add-mod-lists", action="store_true",
+                      help=f"Add {XERO_MODS_REPO}'s two plugin lists (repo.json, repo-core.json) to ChaosGate")
+    mods.add_argument("--core-pack-status", action="store_true", help="Say which Core Pack, if any, is installed")
+    mods.add_argument("--core-pack-install", nargs="?", const="", default=None, metavar="ZIP",
+                      help="Install the Core Pack for the ChaosGate installed now (downloaded from "
+                           f"{XERO_MODS_REPO} and checked against its SHA-256), or from ZIP. Close the game first")
+    mods.add_argument("--core-pack-uninstall", action="store_true",
+                      help="Put ChaosGate's original two files back from the Core Pack's backup")
     return p
 
 
@@ -7313,7 +7682,8 @@ def handle_gate_actions(args: argparse.Namespace) -> int | None:
             "game_settings", "set_game_setting", "game_status", "chaosgate_status", "install_chaosgate",
             "install_dotnet", "chaosgate_set_game_folder", "chaosgate_plugins", "chaosgate_enable",
             "chaosgate_disable", "chaosgate_install_plugin", "chaosgate_add_repo", "chaosgate_remove_repo",
-            "chaosgate_ini")):
+            "chaosgate_ini", "mods", "mod_action", "add_mod_lists", "core_pack_status", "core_pack_install",
+            "core_pack_uninstall")):
         return None
     settings, runner, prefix, install = resolve_paths_quietly(args)
     if args.game_settings:
@@ -7402,6 +7772,9 @@ def handle_gate_actions(args: argparse.Namespace) -> int | None:
         elif args.chaosgate_remove_repo:
             removed = remove_chaosgate_repo(home, args.chaosgate_remove_repo)
             print("Removed. Plugins installed from it stay, without updates." if removed else "That list isn't added.")
+        elif args.mods or args.mod_action or args.add_mod_lists or args.core_pack_status \
+                or args.core_pack_install is not None or args.core_pack_uninstall:
+            return handle_mod_actions(args, folder, home)
         elif args.chaosgate_ini:
             for item in args.chaosgate_ini:
                 name, sep, value = item.partition("=")
@@ -7412,6 +7785,73 @@ def handle_gate_actions(args: argparse.Namespace) -> int | None:
                 print(f"overlay.ini [{section}] {key}={value.strip()} (from the next game start)")
     except (ValueError, OSError) as exc:
         fail(str(exc))
+    return 0
+
+
+def open_on_desktop(target: str) -> bool:
+    """Open a folder, file or https address with the desktop's opener (xdg-open); False when there is none."""
+    opener = shutil.which("xdg-open")
+    if opener is None:
+        return False
+    subprocess.Popen([opener, target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return True
+
+
+def handle_mod_actions(args: argparse.Namespace, folder: Path, home: Path) -> int:
+    """--mods, --mod/--mod-action, --add-mod-lists and the Core Pack options (ValueError/ToolError to the caller)."""
+    running = game_is_running() or chaosgate_running()
+    if args.mods or args.core_pack_status:
+        try:
+            packs = core_pack_index()
+        except ToolError as exc:
+            warn(str(exc))
+            packs = None
+        lines = xero_mods_report(folder, home, packs)
+        for line in (lines if args.mods else [l for l in lines if l.startswith(("Core Pack", "overlay.ini"))]):
+            print("  " + line)
+        if args.mods:
+            missing = [u for u in XERO_MODS_LISTS if u not in chaosgate_repos(home)]
+            if missing:
+                print(f"To get them in game: {companion_command('--add-mod-lists')}, then Insert, All plugins.")
+        return 0
+    if args.add_mod_lists:
+        for url in XERO_MODS_LISTS:
+            print(f"Added {add_chaosgate_repo(home, url)}.")
+        print("ChaosGate doesn't check third-party plugins; their author is responsible for them. repo-core.json's "
+              "mods need the Core Pack (--core-pack-install).")
+        return 0
+    if args.core_pack_install is not None or args.core_pack_uninstall:
+        if running:
+            fail("close the game and ChaosGate first")
+        if args.core_pack_uninstall:
+            print(uninstall_core_pack(folder, core_pack_index()))
+        else:
+            zip_path = Path(args.core_pack_install).expanduser() if args.core_pack_install else None
+            print(install_core_pack(folder, zip_path))
+        return 0
+    mod = xero_mod(args.mod)
+    action = args.mod_action
+    if action == "settings":
+        target = home / "overlay.ini" if mod.ini else mod_config_dir(home, mod)
+        if not mod.ini:
+            target.mkdir(parents=True, exist_ok=True)
+        print(f"{mod.display} settings: {target}")
+        open_on_desktop(str(target))
+    elif action == "docs":
+        print(f"{mod.display} readme: {mod.docs}")
+        open_on_desktop(mod.docs)
+    elif action == "backup":
+        print(f"Backed up to {backup_mod_settings(home, mod)}")
+    elif action == "reset":
+        print(reset_mod_settings(home, mod, running))
+    else:
+        if not mod.editor:
+            raise ValueError(f"{mod.display} has no on-screen editor")
+        command = {"editor": "ToggleEditor", "editor-open": "OpenEditor", "editor-close": "CloseEditor"}[action]
+        send_mod_command(home, mod, command)
+        print(f"Sent to {mod.display}: {command}." + ("" if running else " The game isn't running: it is ignored "
+                                                                         "unless the game starts within 30 seconds."))
     return 0
 
 
@@ -7476,7 +7916,8 @@ def main(argv: list[str] | None = None) -> int:
                              "install_chaosgate", "install_dotnet", "chaosgate_set_game_folder", "chaosgate_plugins",
                              "chaosgate_enable", "chaosgate_disable", "chaosgate_install_plugin",
                              "chaosgate_add_repo", "chaosgate_remove_repo", "chaosgate_ini", "chaosgate_keys",
-                             "first_run", "init_prefix", "install_dotnet48", "check_update", "update")
+                             "mods", "mod_action", "add_mod_lists", "core_pack_status", "core_pack_install",
+                             "core_pack_uninstall", "first_run", "init_prefix", "install_dotnet48", "check_update", "update")
                  if getattr(args, f) not in (None, False)]
     if len(exclusive) > 1:
         parser.error("choose only one of: " + ", ".join("--" + f.replace("_", "-") for f in exclusive))
@@ -7486,6 +7927,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--yes only goes with --cleanup")
     if args.replace and args.chaosgate_install_plugin is None:
         parser.error("--replace only goes with --chaosgate-install-plugin")
+    if (args.mod is None) != (args.mod_action is None):
+        parser.error("--mod and --mod-action go together, as in --mod HudEditor --mod-action editor")
+    if args.mod is not None and args.mod.strip().lower() not in XERO_MODS:
+        parser.error(f"--mod: one of {', '.join(m.name for m in XERO_MODS.values())}")
     if args.chaosgate_zip is not None and args.install_chaosgate is None:
         parser.error("--chaosgate-zip only goes with --install-chaosgate")
     if args.update_repo is not None and not UPDATE_REPO_RE.fullmatch(args.update_repo):

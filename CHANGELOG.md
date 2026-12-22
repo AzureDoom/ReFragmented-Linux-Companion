@@ -2,6 +2,18 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [4.24.0] - Xero's mods and the Core Pack
+
+Saved settings carry over. The Wayland worker is unchanged (still 4.23). Server rules: nothing here plays for the player; the editor commands only open or close a mod's editor.
+
+### Added
+- **Xero's mods** (UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields, from XeroOmega/ChaosGateMods-repo): a card on the ChaosGate tab and `--mods`, `--mod NAME --mod-action settings|docs|backup|reset|editor|editor-open|editor-close` and `--add-mod-lists`. Settings folder and readme links, a settings backup (zip in `data/companion-backups`), a reset that backs up first, and the on-screen editors of HUD Layout Editor and Virtual Hitboxes opened or closed while the game runs, through a command file the mod reads (`data/pluginConfigs/<Mod>/companion-command.json`; ignored after 30 s).
+- **Core Pack**: `--core-pack-status`, `--core-pack-install [ZIP]` and `--core-pack-uninstall`, and buttons for them. The pack for the ChaosGate files installed now is downloaded from the repository's `core/index.json` and checked against its SHA-256; it is installed the way its own `install-core.sh` does (only over the exact original files, originals kept in `data/core-pack/backup-<version>`), without running anything from the zip.
+- `--mods` shows `overlay.ini` `[hudlayout]` and `[smoothfields]` `enabled`, which ChaosGate 0.8.37 sets while a plugin asks for them.
+
+### Tests
+- `test_chaosgate.py`: the mods (states, command file, backup, reset online and offline, Smooth Fields' overlay.ini keys) and the Core Pack (index, install from the list and from a zip, backup, plugins copied, a stray file left out, uninstall, refusal over unknown files, a bad SHA-256, a damaged file), and the `--mod` option checks.
+
 ## [Patch 4.23.2] - key probe: you press every key
 
 Server rules check (Re-Epitaph modding rules: nothing may play for the player). Saved settings carry over. The Wayland worker is unchanged (still 4.23).

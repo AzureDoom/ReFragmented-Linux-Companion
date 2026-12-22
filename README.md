@@ -178,7 +178,7 @@ Command-line equivalents:
 | Key and mouse bindings switches | `--x11-input`/`--no-x11-input`, `--wayland-input`/`--no-wayland-input` |
 | Updates (Tools) | `--auto-update`/`--no-auto-update`, `--update-repo OWNER/NAME`, `--check-update`, `--update` |
 | Plugin manager key | `--chaosgate-keys` lists the keys; `--chaosgate-ini overlay.toggle_key=F10` |
-| ChaosGate tab | `--launch-with`, `--chaosgate-dir`, `--install-chaosgate`, `--install-dotnet`, `--chaosgate-status`, `--chaosgate-plugins`, `--chaosgate-enable`/`--chaosgate-disable NAME`, `--chaosgate-install-plugin ZIP`, `--chaosgate-add-repo`/`--chaosgate-remove-repo URL`, `--chaosgate-ini` |
+| ChaosGate tab | `--launch-with`, `--chaosgate-dir`, `--install-chaosgate`, `--install-dotnet`, `--chaosgate-status`, `--chaosgate-plugins`, `--chaosgate-enable`/`--chaosgate-disable NAME`, `--chaosgate-install-plugin ZIP`, `--chaosgate-add-repo`/`--chaosgate-remove-repo URL`, `--chaosgate-ini`; Xero's mods: `--mods`, `--mod NAME --mod-action ...`, `--add-mod-lists`, `--core-pack-*` |
 
 On a Steam Deck, use the window in Desktop Mode. Tk isn't scaled for touch in Gaming Mode.
 
@@ -229,6 +229,32 @@ python3 refragmented-linux.py                            # ChaosGate opens: pres
 - `--chaosgate-install-plugin ZIP` puts a plugin or texture-pack zip into ChaosGate's local plugin folder; install it in game from **All plugins**, where it shows **UNVERIFIED**. Both layouts work: `plugin.json` at the top, or a release package with `plugins-available/<Name>/plugin.json` (several plugins in one zip, optionally in one top folder). A `SHA256SUMS` file in the package is checked first and nothing is unpacked if a file doesn't match; ChaosGate's own files in a package (`overlay/`, `framework/`...) are left out. The zip is checked the way ChaosGate checks downloads (at most 32 MB, 256 files, 64 MB unpacked, no links or paths leaving its folder). Only add plugins you trust: they run inside the game.
 - `--chaosgate-add-repo URL` and `--chaosgate-remove-repo URL` manage third-party plugin lists (an `https://` address of a `repo.json`, with the same rules as ChaosGate). Their plugins show a THIRD-PARTY badge.
 - `--chaosgate-ini SECTION.KEY=VALUE` changes `overlay.ini`: `overlay.toggle_key` (the plugin manager's key, default `0x2D`, Insert; a name such as `F10` or a Windows key code; `--chaosgate-keys` lists them, and F7, F8 and F9 are refused because the helper uses them), `texswap.enabled` (texture packs, `on`/`off` or `1`/`0`), `texswap.upload_memory` (`auto`, `cached`, `off`) and `texswap.log` (log texture keys for making packs, `on`/`off`).
+
+### Xero's mods and the Core Pack
+
+UI Suite, HUD Layout Editor, Virtual Hitboxes and Smooth Fields ([XeroOmega/ChaosGateMods-repo](https://github.com/XeroOmega/ChaosGateMods-repo)) get their own buttons on the **ChaosGate** tab (**Xero's mods**) and options:
+
+```bash
+python3 refragmented-linux.py --add-mod-lists                         # their repo.json and repo-core.json, for Insert, All plugins
+python3 refragmented-linux.py --mods                                  # each mod, the Core Pack, and ChaosGate's [hudlayout] / [smoothfields] switches
+python3 refragmented-linux.py --core-pack-install                     # the Core Pack for the ChaosGate installed now (game closed)
+python3 refragmented-linux.py --mod HudEditor --mod-action editor     # open or close its on-screen editor (game running)
+python3 refragmented-linux.py --mod UiSuite --mod-action backup       # zip its settings into data/companion-backups
+```
+
+- `--mod NAME --mod-action ACTION`, NAME one of `UiSuite`, `HudEditor`, `VirtualHitboxes`, `SmoothFields`:
+  `settings` opens its settings folder (Smooth Fields: `overlay.ini`), `docs` its readme, `backup` zips its settings,
+  `reset` backs up and then puts it back to defaults (with the game closed; while it runs, HUD Layout Editor and
+  Virtual Hitboxes reset their layouts themselves, after their own copy), `editor`, `editor-open` and `editor-close` its
+  on-screen editor (HUD Layout Editor, Ctrl+F7 in game; Virtual Hitboxes, Ctrl+F6).
+- The editor and reset commands are a small file, `data/pluginConfigs/<Mod>/companion-command.json`, that the running
+  mod reads within a second and deletes; one older than 30 seconds is ignored. Nothing is typed into the game.
+- `--core-pack-install [ZIP]` downloads the Core Pack built for your ChaosGate files from the repository's
+  `core/index.json` and checks it against the SHA-256 there (or takes a downloaded ZIP), then does what the pack's own
+  `install-core.sh` does: it swaps only over the exact original files the pack was built for, keeps them in
+  `<ChaosGate>/data/core-pack/backup-<version>`, and copies the pack's plugins into `plugins-available`. Nothing from the
+  zip is run. `--core-pack-uninstall` puts the originals back, only over the pack's own files; `--core-pack-status`
+  says which pack is in. After installing, restart the game once so the HUD layout and Smooth Fields hooks go in.
 
 Not possible from the helper: drawing anything in game, installing official plugins outside the game (ChaosGate checks their signatures itself; use Insert), and converting texture packs to BC1/BC3 (ChaosGate's `tools/texpack-bc` does that on Windows). Keep Insert (or your `toggle_key`) out of the helper's key bindings so it reaches the plugin manager. Under Proton with Vulkan, ChaosGate's HD text can flicker in chat; DirectX 12, or chat font Type 2 or 3, avoids it.
 
@@ -717,6 +743,10 @@ Options in the first sixteen rows (`--sensitivity` to `--install-dir`) are remem
 | `--chaosgate-add-repo URL`, `--chaosgate-remove-repo URL` | Manage third-party plugin lists | |
 | `--chaosgate-ini SECTION.KEY=VALUE` | Change `overlay.ini` (repeatable); `on`/`off` work for the 0/1 settings | |
 | `--chaosgate-keys` | List the keys the plugin manager can use, with their Windows key codes (F7, F8 and F9 are kept for the helper) | |
+| `--mods` | Xero's mods, the Core Pack, and ChaosGate's HUD layout / Smooth Fields switches | |
+| `--mod NAME --mod-action settings\|docs\|backup\|reset\|editor\|editor-open\|editor-close` | Links, backup, reset and on-screen editors of UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields | |
+| `--add-mod-lists` | Add XeroOmega/ChaosGateMods-repo's `repo.json` and `repo-core.json` | |
+| `--core-pack-status`, `--core-pack-install [ZIP]`, `--core-pack-uninstall` | The Core Pack for HUD Layout Editor and Smooth Fields | |
 
 Only one of the options that "exit" can be used at a time (`--bind` itself can be repeated). `python3 refragmented-linux.py --help` shows every option by group, the in-game keys, examples, and the exit codes.
 

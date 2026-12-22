@@ -560,5 +560,124 @@ proc.wait(timeout=10)
 check("launch: start_launcher starts ChaosGate instead of the official launcher",
       calls.read_text().strip() == "C:\\ChaosGate\\ChaosGate.exe", calls.read_text() if calls.exists() else "")
 
+# --- Xero's mods: links, commands, backup, reset ---
+mgate = HOME / "mods-gate"
+(mgate / "data/pluginConfigs/HudEditor").mkdir(parents=True)
+(mgate / "ChaosGate.exe").write_bytes(version_blob("0.8.37.1"))
+mhome = mgate / "data"
+plugin_dir(mhome / "plugins", "HudEditor")
+(mhome / "plugins.json").write_text(json.dumps({"Enabled": ["HudEditor"]}))
+(mhome / "pluginConfigs/HudEditor/config.json").write_text('{"Version": 3}')
+(mhome / "overlay.ini").write_text("[smoothfields]\r\nenabled=1\r\nsoftness=2.00\r\n")
+check("mods: names case-insensitive", rf.xero_mod("hudeditor").name == "HudEditor"
+      and raises(lambda: rf.xero_mod("Nope")))
+states = {s.mod.name: s for s in rf.xero_mod_states(mgate, mhome)}
+check("mods: installed and enabled read", states["HudEditor"].installed and states["HudEditor"].enabled
+      and not states["UiSuite"].installed)
+cmd_path = rf.send_mod_command(mhome, rf.xero_mod("HudEditor"), "ToggleEditor")
+sent = json.loads(cmd_path.read_text())
+check("mods: command file", cmd_path == mhome / "pluginConfigs/HudEditor/companion-command.json"
+      and sent["Command"] == "ToggleEditor" and abs(sent["Issued"] / 1000 - __import__("time").time()) < 5
+      and len(sent["Nonce"]) == 12)
+check("mods: only known commands, only mods that read them",
+      raises(lambda: rf.send_mod_command(mhome, rf.xero_mod("HudEditor"), "Explode"))
+      and raises(lambda: rf.send_mod_command(mhome, rf.xero_mod("UiSuite"), "ToggleEditor")))
+cmd_path.unlink()
+bk = rf.backup_mod_settings(mhome, rf.xero_mod("HudEditor"))
+check("mods: backup zip has the settings", zipfile.ZipFile(bk).namelist() == ["HudEditor/config.json"])
+check("mods: nothing to back up is an error", raises(lambda: rf.backup_mod_settings(mhome, rf.xero_mod("UiSuite"))))
+sbk = rf.backup_mod_settings(mhome, rf.xero_mod("SmoothFields"))
+check("mods: Smooth Fields backup keeps its overlay.ini keys",
+      zipfile.ZipFile(sbk).read("overlay.ini.txt").decode() == "[smoothfields]\nsoftness=2.00\n")
+check("mods: reset while running needs a mod that takes commands",
+      raises(lambda: rf.reset_mod_settings(mhome, rf.xero_mod("SmoothFields"), running=True)))
+msg = rf.reset_mod_settings(mhome, rf.xero_mod("HudEditor"), running=True)
+check("mods: reset while running is a command", json.loads(
+    (mhome / "pluginConfigs/HudEditor/companion-command.json").read_text())["Command"] == "ResetLayout")
+(mhome / "pluginConfigs/HudEditor/companion-command.json").unlink()
+msg = rf.reset_mod_settings(mhome, rf.xero_mod("HudEditor"), running=False)
+check("mods: reset offline backs up, then removes the settings",
+      not (mhome / "pluginConfigs/HudEditor/config.json").exists() and "Backup:" in msg)
+rf.reset_mod_settings(mhome, rf.xero_mod("SmoothFields"), running=False)
+check("mods: Smooth Fields reset keeps enabled (ChaosGate's) and drops its own keys",
+      rf.ini_value(mhome / "overlay.ini", "smoothfields", "enabled") == "1"
+      and rf.ini_value(mhome / "overlay.ini", "smoothfields", "softness") is None)
+report = rf.xero_mods_report(mgate, mhome, None)
+check("mods: report lines", any(l.startswith("HUD Layout Editor 1.0.0: on") for l in report)
+      and any("[smoothfields] enabled=1" in l for l in report) and any("Core Pack: unknown" in l for l in report))
+
+# --- Core Pack: install, status, uninstall (a pack built like make_core_pack.py makes them) ---
+van = {"overlay/chaosgate_overlay.dll": b"vanilla overlay", "framework/ChaosGate.Framework.dll": b"vanilla framework"}
+pat = {"overlay/chaosgate_overlay.dll": b"patched overlay", "framework/ChaosGate.Framework.dll": b"patched framework"}
+for rel, blob in van.items():
+    (mgate / rel).parent.mkdir(parents=True, exist_ok=True)
+    (mgate / rel).write_bytes(blob)
+H = lambda b: hashlib.sha256(b).hexdigest()
+top = "ChaosGate-CorePack-1.4.0-for-0.8.37.1/"
+pack_zip = HOME / "corepack.zip"
+with zipfile.ZipFile(pack_zip, "w") as z:
+    z.writestr(top + "core-files.tsv", "corepack\t1.4.0\nchaosgate\t0.8.37.1\n" + "".join(
+        f"file\t{p}\t{H(van[p])}\t{H(pat[p])}\n" for p in van))
+    for p, blob in pat.items():
+        z.writestr(top + "files/" + p, blob)
+    z.writestr(top + "plugins-available/HudEditor/plugin.json", "{}")
+    z.writestr(top + "plugins-available/HudEditor/HudEditor.dll", b"MZ")
+    z.writestr(top + "plugins-available/plugin.json", "{}")  # not <Plugin>/<file>: left out
+index = {"Format": 1, "Packs": [{"ChaosGateVersion": "0.8.37.1", "CorePack": "1.4.0",
+                                 "Path": "core/0.8.37.1/ChaosGate-CorePack-1.4.0-for-0.8.37.1.zip",
+                                 "Sha256": H(pack_zip.read_bytes()),
+                                 "Files": [{"Path": p.replace("/", "\\"), "Vanilla": H(van[p]), "Patched": H(pat[p])}
+                                           for p in van]}]}
+pfetched = []
+
+
+def pack_fetch(url, limit, dest=None, accept="*/*"):
+    pfetched.append(url)
+    if url == rf.CORE_PACK_INDEX:
+        return json.dumps(index).encode()
+    if dest is not None:
+        dest.write_bytes(pack_zip.read_bytes())
+        return b""
+    raise AssertionError(url)
+
+
+packs = rf.core_pack_index(pack_fetch)
+check("core: index read", len(packs) == 1 and packs[0].files[0][0] == "overlay/chaosgate_overlay.dll")
+check("core: odd index entries dropped", rf.parse_core_index({"Packs": [{"Path": "../x.zip", "Files": []}, 5]}) == [])
+check("core: vanilla files seen", rf.core_pack_state(mgate, packs)[0] == "vanilla")
+out = rf.install_core_pack(mgate, fetch=pack_fetch)
+check("core: downloaded from the repo and installed", pfetched[-1] == rf.XERO_MODS_RAW + index["Packs"][0]["Path"]
+      and all((mgate / p).read_bytes() == pat[p] for p in pat) and "1.4.0" in out)
+check("core: originals backed up", all((mgate / "data/core-pack/backup-0.8.37.1" / p).read_bytes() == van[p] for p in van))
+check("core: plugins copied, stray top-level files not",
+      (mgate / "plugins-available/HudEditor/HudEditor.dll").read_bytes() == b"MZ"
+      and not (mgate / "plugins-available/plugin.json").exists())
+check("core: status installed", rf.core_pack_state(mgate, packs)[0] == "installed")
+check("core: install again is a no-op", "already" in rf.install_core_pack(mgate, pack_zip))
+print(rf.uninstall_core_pack(mgate, packs))
+check("core: uninstall puts the originals back", all((mgate / p).read_bytes() == van[p] for p in van))
+check("core: from a zip too", "installed" in rf.install_core_pack(mgate, pack_zip)
+      and rf.core_pack_state(mgate, packs)[0] == "installed")
+rf.uninstall_core_pack(mgate, packs)
+(mgate / "overlay/chaosgate_overlay.dll").write_bytes(b"something else")
+check("core: refuses over files it doesn't know", raises(lambda: rf.install_core_pack(mgate, pack_zip), rf.ToolError)
+      and (mgate / "overlay/chaosgate_overlay.dll").read_bytes() == b"something else")
+check("core: uninstall leaves unknown files alone", raises(lambda: rf.uninstall_core_pack(mgate, packs), rf.ToolError))
+(mgate / "overlay/chaosgate_overlay.dll").write_bytes(van["overlay/chaosgate_overlay.dll"])
+bad_index = json.loads(json.dumps(index))
+bad_index["Packs"][0]["Sha256"] = "0" * 64
+check("core: a download that doesn't match its SHA-256 changes nothing", raises(lambda: rf.install_core_pack(
+    mgate, fetch=lambda u, l, dest=None, accept="*/*": json.dumps(bad_index).encode() if u == rf.CORE_PACK_INDEX
+    else (dest.write_bytes(pack_zip.read_bytes()) and b"")), rf.ToolError)
+      and rf.core_pack_state(mgate, packs)[0] == "vanilla")
+damaged = HOME / "damaged.zip"
+with zipfile.ZipFile(pack_zip) as src, zipfile.ZipFile(damaged, "w") as z:
+    for item in src.infolist():
+        z.writestr(item, b"broken" if item.filename.endswith("Framework.dll") else src.read(item))
+check("core: a damaged pack file changes nothing", raises(lambda: rf.install_core_pack(mgate, damaged), rf.ToolError)
+      and rf.core_pack_state(mgate, packs)[0] == "vanilla")
+check("cli: --mod needs --mod-action", cli("--mod", "HudEditor").returncode == 2)
+check("cli: --mod checks the name", cli("--mod", "Nope", "--mod-action", "docs").returncode == 2)
+
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)

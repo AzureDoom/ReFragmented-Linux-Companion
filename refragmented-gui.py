@@ -26,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-GUI_VERSION = "4.23.2"
+GUI_VERSION = "4.24.0"
 COMPANION_NAME = "refragmented-linux.py"
 
 TK_MISSING_HELP = (
@@ -2923,6 +2923,64 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 self.tip(row, f"{title} ({section}.{key} in overlay.ini)\n\n{help_text}\n\nCommand line: {cli}")
             ttk.Button(overlay.body, text="Apply overlay settings", style="Small.TButton",
                        command=self.apply_overlay_ini).pack(anchor="w", pady=(6, 0))
+            self.build_mods(inner)
+
+        def build_mods(self, inner):
+            """Xero's mods: links to their settings and readmes, backup and reset, their editors, the Core Pack."""
+            card = self.card(inner, "Xero's mods", "UI Suite, HUD Layout Editor, Virtual Hitboxes and Smooth Fields "
+                             f"({rf.XERO_MODS_REPO}). Install and update them in game (Insert, All plugins) after "
+                             "adding their lists. The editor buttons work while the game runs: the mod opens or "
+                             "closes its editor within a second.")
+            card.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 18))
+            line = ttk.Frame(card.body, style="Card.TFrame")
+            line.pack(fill="x")
+            self.mod_choice = tk.StringVar(value="UiSuite")
+            names = [m.name for m in rf.XERO_MODS.values()]
+            ttk.Combobox(line, textvariable=self.mod_choice, values=names, state="readonly",
+                         width=18).pack(side="left")
+            for text, action in (("Settings folder", "settings"), ("Readme", "docs"), ("Back up", "backup"),
+                                 ("Reset…", "reset"), ("Open/close editor", "editor")):
+                ttk.Button(line, text=text, style="Small.TButton",
+                           command=lambda a=action: self.mod_action(a)).pack(side="left", padx=(6, 0))
+            line = ttk.Frame(card.body, style="Card.TFrame")
+            line.pack(fill="x", pady=(8, 0))
+            ttk.Button(line, text="Add their plugin lists", style="Small.TButton",
+                       command=lambda: self.gate_cli(["--add-mod-lists"])).pack(side="left")
+            ttk.Button(line, text="Install Core Pack", style="Small.TButton",
+                       command=self.core_pack_install).pack(side="left", padx=(6, 0))
+            ttk.Button(line, text="Uninstall Core Pack", style="Small.TButton",
+                       command=self.core_pack_uninstall).pack(side="left", padx=(6, 0))
+            ttk.Button(line, text="Show status", style="Small.TButton",
+                       command=lambda: self.gate_cli(["--mods"])).pack(side="left", padx=(6, 0))
+            self.mods_summary = ttk.Label(card.body, text="", style="Muted.TLabel", wraplength=900, justify="left")
+            self.mods_summary.pack(anchor="w", pady=(8, 0))
+
+        def mod_action(self, action: str):
+            mod = rf.xero_mod(self.mod_choice.get())
+            if action == "editor" and not mod.editor:
+                self.info("Editor", f"{mod.display} has no on-screen editor. HUD Layout Editor (Ctrl+F7) and Virtual "
+                                    "Hitboxes (Ctrl+F6) do.", parent=self.root)
+                return
+            if action == "reset" and not self.ask(
+                    "Reset", f"Put {mod.display} back to its defaults? Its settings are backed up first (in "
+                    "data/companion-backups, or by the mod itself beside its settings while the game runs).",
+                    icon="warning", parent=self.root):
+                return
+            self.gate_cli(["--mod", mod.name, "--mod-action", action])
+
+        def core_pack_install(self):
+            if not self.ask("Core Pack", "Install the Core Pack for the ChaosGate installed now? It swaps two "
+                                         "ChaosGate files (the originals are kept and can be put back) so HUD Layout "
+                                         "Editor and Smooth Fields work. Close the game and ChaosGate first.",
+                            parent=self.root):
+                return
+            self.gate_cli(["--core-pack-install"])
+
+        def core_pack_uninstall(self):
+            if self.ask("Core Pack", "Put ChaosGate's original two files back? HUD Layout Editor and Smooth Fields "
+                                     "then wait (your settings stay). Close the game and ChaosGate first.",
+                        parent=self.root):
+                self.gate_cli(["--core-pack-uninstall"])
 
         def chaosgate_paths(self):
             found = self.game_install(quiet=True)
@@ -2959,6 +3017,10 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             ini = rf.overlay_ini_settings(home)
             for k, var in self.ini_vars.items():
                 var.set(ini[k])
+            if hasattr(self, "mods_summary"):
+                # Offline here (the Core Pack list is fetched only by "Show status").
+                lines = [l for l in rf.xero_mods_report(folder, home, None) if not l.startswith("Core Pack")]
+                self.mods_summary.configure(text="\n".join(lines))
 
         def show_plugin(self, _event=None):
             sel = self.plugin_tree.selection()
