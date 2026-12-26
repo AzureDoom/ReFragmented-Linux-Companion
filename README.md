@@ -285,7 +285,8 @@ Not possible from the helper: drawing anything in game, installing official plug
 
 ## Controls
 
-> **Tip: Mouse Look & Buttons.** If you start the game through ChaosGate, Xero's **Mouse Look & Buttons** plugin gives
+> **Tip: Mouse Look & Buttons**, available at [XeroOmega/ChaosGateMods-repo](https://github.com/XeroOmega/ChaosGateMods-repo).
+> If you start the game through ChaosGate, Xero's **Mouse Look & Buttons** plugin gives
 > you the mouse look, scroll zoom and bindings below inside the game, with nothing running outside it (no X11 helper,
 > no Wayland worker or password; Windows too), and takes over your saved settings from `config.json`. Add Xero's
 > plugin list with `--add-mod-lists` (or **Run fix** in the checks), then install it in game from Insert, **All
