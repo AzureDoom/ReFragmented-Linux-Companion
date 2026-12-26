@@ -134,6 +134,13 @@ check("keys: mouse buttons", buttons == {1: "mouse_left", 2: "mouse_middle", 3: 
 term = g.in_terminal(["xterm", "-e"], ["python3", "/a b/c.py", "--x"])
 check("terminal: command quoted and kept open", term[:3] == ["xterm", "-e", "bash"] and "'/a b/c.py'" in term[-1]
       and "read -r" in term[-1])
+# The window closes by itself on success and waits for Enter on an error: run the script without a terminal.
+import subprocess as _sp
+for cmd, code, waits in ((["true"], 0, False), (["false"], 1, True)):
+    script = g.in_terminal([], cmd)[-1].replace("sleep 2", "sleep 0")
+    r = _sp.run(["bash", "-c", script], input="\n", capture_output=True, text=True, timeout=10)
+    check(f"terminal: {cmd[0]} closes {'after Enter' if waits else 'by itself'}",
+          r.returncode == code and ("Press Enter" in r.stdout) == waits, r.stdout)
 
 # Light/dark detection, with fake desktop answers.
 def fake_run(answers):
@@ -180,6 +187,17 @@ check("home: server checked every 10 minutes, worker every minute", g.SERVER_REF
 check("worker notice: outdated worker", g.worker_notice(rf, "auto")[1] == "Reinstall worker")
 rf.installed_worker_version = lambda: None
 check("worker notice: missing where Wayland needs it", g.worker_notice(rf, "auto")[1] == "Install worker")
+check("worker notice: missing, it mentions starting without Wayland input",
+      "Turn off" in g.worker_notice(rf, "auto")[0])
+check("worker notice: nothing missing-wise with the Wayland bindings off",
+      g.worker_notice(rf, "auto", False, False) == ("", ""))
+real_worker_installed = rf.is_wayland_worker_installed
+rf.is_wayland_worker_installed = lambda: False
+check("worker notice: nothing while Mouse Look & Buttons does the input", g.worker_notice(rf, "auto", True) == ("", ""))
+rf.is_wayland_worker_installed = lambda: True
+check("worker notice: with Mouse Look & Buttons, an installed worker is offered for removal",
+      g.worker_notice(rf, "auto", True)[1] == "Remove worker")
+rf.is_wayland_worker_installed = real_worker_installed
 rf.resolve_backend = lambda b: "x11"
 check("worker notice: nothing when X11 doesn't need it", g.worker_notice(rf, "auto") == ("", ""))
 rf.installed_worker_version = lambda: rf.WORKER_VERSION
@@ -243,6 +261,39 @@ else:
             settle(0.1)
         settle(0.3)
 
+    # The AppImage opens this window by default: its daily update check runs from here too, not only from a launch.
+    real_image, real_check = rf.appimage_path, rf.check_update
+    updates = []
+
+    def fake_check(settings, install, fetch=None, quiet=False, say=print):
+        updates.append(install)
+        say("Version 9.9.9 is available (test).")
+        say("Updated to 9.9.9. It is used from the next start.")
+        return 0
+    rf.appimage_path, rf.check_update = (lambda: Path("/tmp/fake.AppImage")), fake_check
+    with contextlib.suppress(FileNotFoundError):
+        rf.UPDATE_CHECK_FILE.unlink()
+    app.start_auto_update()
+    end = time.time() + 5
+    while time.time() < end and "Updated to 9.9.9" not in app.console.get("1.0", "end"):
+        settle(0.1)
+    check("update: the settings window runs the daily check and shows what it did", updates == [True]
+          and "Updated to 9.9.9" in app.console.get("1.0", "end"))
+    app.start_auto_update()
+    check("update: once a day (the window claims the check, so a launch from it doesn't check again)",
+          updates == [True] and not rf.update_check_due())
+    rf.UPDATE_CHECK_FILE.unlink()
+    saved_auto = rf.load_saved_config()
+    rf.update_saved_settings({"auto_update": False})
+    app.start_auto_update()
+    settle(0.6)
+    check("update: off with Update automatically off", updates == [True])
+    rf.appimage_path, rf.check_update = real_image, real_check
+    with contextlib.suppress(FileNotFoundError):
+        rf.CONFIG_PATH.unlink()
+    if saved_auto:
+        rf.atomic_write_text(rf.CONFIG_PATH, json.dumps(saved_auto))
+
     settle()
     check("window: opens with defaults, nothing to save", not app.dirty and "Saved" in app.status.cget("text")
           and app.save_button.instate(["disabled"]))
@@ -266,7 +317,61 @@ else:
     check("home: Launch game is on the Home tab", str(app.launch_button).startswith(str(home_tab)))
     check("home: setup shows the runner", "[wine]" in app.home_setup["runner"].cget("text")
           or "none found" in app.home_setup["runner"].cget("text"), app.home_setup["runner"].cget("text"))
+    # Mouse Look & Buttons doing the input: the Controls and Keys tabs are put away on Tools, which opens them in a
+    # window of their own, and everything is back without the mod.
+    names = lambda: [app.notebook.tab(t, "text").strip() for t in app.notebook.tabs()
+                     if app.notebook.tab(t, "state") != "hidden"]
+    app.notebook.select(app.controls_tab)
+    app.input_by_mod = True
+    app.apply_input_lock()
+    settle()
+    check("mod input: Controls and Keys hidden", "Controls" not in names() and "Keys" not in names()
+          and app.notebook.select() == str(app.tools_tab), names())
+    check("mod input: Tools offers them, and its input installs are off",
+          app.input_card.winfo_manager() == "grid" and all(w.instate(["disabled"]) for w in app.input_areas)
+          and len(app.input_areas) == 2)
+    app.open_input_window()
+    settle()
+    check("mod input: the window holds both pages, editable", app.input_window_open
+          and app.input_holder.winfo_ismapped() and len(app.input_tabs.tabs()) == 2
+          and "Controls" not in names() and all(b.winfo_manager() for b in app.input_banners))
+    was = app.vars["sensitivity"].get()
+    app.vars["sensitivity"].set("3.1")
+    settle()
+    check("mod input: a change in the window counts as unsaved", app.dirty)
+    app.vars["sensitivity"].set(was)
+    settle()
+    app.close_input_window()
+    settle()
+    check("mod input: closing the window keeps them on Tools", not app.input_window_open
+          and "Controls" not in names() and not app.input_holder.winfo_ismapped())
+    app.open_input_window()
+    settle()
+    app.input_by_mod = False
+    app.apply_input_lock()
+    settle()
+    check("mod input: without the mod the window closes and the tabs come back in place",
+          not app.input_window_open and names()[:4] == ["Home", "First run", "Controls", "Keys"]
+          and app.input_card.winfo_manager() == "" and all(w.instate(["!disabled"]) for w in app.input_areas)
+          and not any(b.winfo_manager() for b in app.input_banners), names())
+    # The one-time notice, which removes an installed worker.
+    removed = []
+    real_uninstall, app.uninstall_worker = app.uninstall_worker, lambda: removed.append(1)
+    rf.is_wayland_worker_installed = lambda: True
+    app.input_by_mod = True
+    shown = len(dialogs)
+    app.mod_input_notice()
+    check("mod input notice: shown once, and the worker removed", len(dialogs) == shown + 1 and removed == [1]
+          and "no longer need input control outside the game" in dialogs[-1][2] and rf.notice_seen(g.MOD_INPUT_NOTICE))
+    app.mod_input_notice()
+    check("mod input notice: not again", len(dialogs) == shown + 1 and removed == [1])
+    app.input_by_mod = False
+    app.apply_input_lock()
+    app.uninstall_worker = real_uninstall
+    rf.is_wayland_worker_installed = real_worker_installed
     sf = app.notebook.nametowidget(app.notebook.tabs()[2])
+    app.notebook.select(sf)  # sized by the notebook again (it was in the input window above)
+    settle()
     sf.canvas.yview_moveto(1.0)
     settle()
     check("window: controls tab scrolls on small screens", sf.canvas.yview()[0] > 0, sf.canvas.yview())
@@ -419,6 +524,8 @@ else:
                     " + '\\n')\nos.replace(tmp, log)\n")
     app.companion_cmd = lambda args: [sys.executable, str(stub), str(rf.WRAPPER_LOG)] + args
     g.find_terminal = lambda: None
+    real_gate = app.worker_gate
+    app.worker_gate = lambda: []   # no Wayland worker question here (checked below)
     app.launch()
     end = time.time() + 10
     while time.time() < end and "helper started" not in app.console.get("1.0", "end"):
@@ -426,6 +533,22 @@ else:
     text = app.console.get("1.0", "end")
     check("launch: without a terminal app, its new log is followed", "helper started ['--non-interactive'] 1" in text
           and "previous run" not in text, text[-300:])
+    # The worker missing on Wayland: the question's answer reaches the companion.
+    real_msg, real_res, real_inst, real_wi = app.message, rf.resolve_backend, rf.is_wayland_worker_installed, \
+        app.saved_values.get("wayland_input", True)
+    rf.resolve_backend, rf.is_wayland_worker_installed = (lambda b: "evdev"), (lambda: False)
+    app.saved_values["wayland_input"] = True
+    asked = {}
+    app.message = lambda title, text, kind="info", buttons=(), default=None: (asked.setdefault("b", buttons), "once")[1]
+    check("launch: worker missing, 'once' starts without Wayland input this time", real_gate() == ["--no-input-once"]
+          and any(v == "off" for _l, v in asked["b"]))
+    app.message = lambda *a, **k: "cancel"
+    check("launch: worker missing, Cancel doesn't launch", real_gate() is None)
+    rf.resolve_backend = lambda b: "x11"
+    check("launch: no question when Wayland isn't used", real_gate() == [])
+    app.message, rf.resolve_backend, rf.is_wayland_worker_installed = real_msg, real_res, real_inst
+    app.saved_values["wayland_input"] = real_wi
+    app.worker_gate = real_gate
     app.tail = None
     record = HOME / "term-args"
     fake_term = HOME / "bin/fake-term"

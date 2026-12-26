@@ -6,12 +6,60 @@ All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only re
 
 Saved settings carry over. The Wayland worker is unchanged (still 4.23). Server rules: nothing here plays for the player; the editor commands only open or close a mod's editor.
 
+### Changed
+- **ChaosGate installs only where it is safe.** `--install-chaosgate` (and **Install or update ChaosGate**) now
+  installs only into a new or empty folder, or one positively identified as ChaosGate (a `ChaosGate.exe` that is a
+  Windows program), and refuses the game folder, any folder inside it and any folder it is in.
+- **ChaosGate updates keep your files and can be undone.** An update no longer deletes the folders the release has
+  before unpacking it: the release is unpacked on the same disk, then each of its files replaces the old one, which
+  is kept aside until all are in; on any error every file is put back. Files the release doesn't have stay, folders
+  or links in the way stop it before anything changes, and `data` and `plugins-available` only get missing files.
+- **The AppImage checks for updates from the settings window too.** Opening the AppImage (the settings window, its
+  default) runs the daily update check in the background, as starting the game does, and shows what it did in the
+  output pane. The check is claimed first, so a game started from the window doesn't check again.
+- README: the mouse look section points ChaosGate players to Mouse Look & Buttons.
+- **Virtual Hitboxes is part of the HUD Layout Editor** (1.7.3): the helper shows it installed and on when the editor is,
+  and its editor commands (Ctrl+F6, reset) still go to its own settings folder.
+- **The Wayland worker missing at launch is a question, not a stop.** On a Wayland desktop with the worker not
+  installed (for example removed while Mouse Look & Buttons did the input, then the mod switched off in game), Launch
+  game (settings window) and the terminal launch offer:
+  - **Switch Mouse Look back on** (when it is installed but off in ChaosGate): it does the input in game, no worker;
+  - **Install the worker** (as before; the terminal also offers the passwordless rule);
+  - **Start without Wayland input handling, once** (new `--no-input-once`, never remembered);
+  - **Start without it and keep it off**: saves `wayland_input` off, the same switch as the Controls tab's "Wayland
+    key and mouse bindings" (or `--wayland-input` turns it back on).
+  Without a terminal it stops as before, naming those options. The Home tab's worker warning has a "Turn off Wayland
+  input" button next to Install worker, and no longer shows while the Wayland bindings are off.
+- **With Mouse Look & Buttons, no input control outside the game.** While the mod does the input in game (installed
+  and on, the game started through ChaosGate):
+  - the settings window says once, on the Home tab, that you no longer need input control outside the game, and
+    removes an installed Wayland worker (new `--uninstall-worker`; asks for your password in a terminal). After that
+    the Home tab offers **Remove worker** while the worker is still installed;
+  - the companion's own input control is off: the Controls and Keys tabs are hidden, and **Tools**, **Open input
+    controls…** opens them in a window of their own (with a note that they apply only without the mod); the Tools
+    tab's python-xlib and worker installs are greyed out, and `--reinstall-worker` and `--install-xlib` say they
+    aren't needed (`--helper-input` does them anyway). Without the mod (switched off or removed) the tabs come back in
+    their place by themselves and an open window closes. Saved input settings are kept;
+  - the checks' **ChaosGate** group shows the mod (on, on but not loaded with the official launcher, off, not
+    installed) and an installed worker that isn't needed; the X11 and Wayland groups need nothing. Not installed, the
+    checks recommend it from Xero's plugin list (`.../ChaosGateMods-repo/main/repo.json`), with **Run fix** adding the
+    list to ChaosGate.
+- The terminal windows the GUI opens (setup, installers, cleanup, the game) close by themselves when the command
+  succeeds, after a two-second "Finished"; on an error they still wait for Enter so it can be read.
+
 ### Added
 - **Xero's mods** (UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields, from XeroOmega/ChaosGateMods-repo): a card on the ChaosGate tab and `--mods`, `--mod NAME --mod-action settings|docs|backup|reset|editor|editor-open|editor-close` and `--add-mod-lists`. Settings folder and readme links, a settings backup (zip in `data/companion-backups`), a reset that backs up first, and the on-screen editors of HUD Layout Editor and Virtual Hitboxes opened or closed while the game runs, through a command file the mod reads (`data/pluginConfigs/<Mod>/companion-command.json`; ignored after 30 s).
 - **Core Pack**: `--core-pack-status`, `--core-pack-install [ZIP]` and `--core-pack-uninstall`, and buttons for them. The pack for the ChaosGate files installed now is downloaded from the repository's `core/index.json` and checked against its SHA-256; it is installed the way its own `install-core.sh` does (only over the exact original files, originals kept in `data/core-pack/backup-<version>`), without running anything from the zip.
 - `--mods` shows `overlay.ini` `[hudlayout]` and `[smoothfields]` `enabled`, which ChaosGate 0.8.37 sets while a plugin asks for them.
+- **Mouse Look & Buttons** (Xero's ChaosGate plugin: this helper's mouse look, scroll zoom and bindings inside the game, Windows too) joins Xero's mods. While the game starts through ChaosGate with it installed and on, the input helper isn't started: no X11 helper, no Wayland worker or password, and nothing pressed twice. The Home tab says so and drops its worker warning, and first-run setup skips python-xlib and the worker. `--helper-input` starts the helper anyway (not remembered).
 
 ### Tests
+- `test_chaosgate.py`: ChaosGate refused in the game folder, a folder it is in, a folder with other files, or one with
+  a fake `ChaosGate.exe`; installed into an empty and a new folder; an update keeps files the release doesn't have,
+  leaves no staging folders, is undone after a failure halfway, and stops before any change at a folder in a file's
+  place or a link out of the folder. `test_gui.py`: the settings window runs the daily update check once, shows its
+  lines, and skips it with Update automatically off.
+- `test_chaosgate.py`: Mouse Look & Buttons keeps the helper off only while it is installed and on, through ChaosGate; its check rows (recommended from Xero's repo.json when missing, a worker that isn't needed), the backend checks needing nothing, the input setup commands refused without `--helper-input`, and the one-time notice file. `test_gui.py`: the worker is offered for removal then, the Controls and Keys tabs move to Tools and its window (editable) and come back in place without the mod, and the one-time notice shows once and removes the worker.
 - `test_chaosgate.py`: the mods (states, command file, backup, reset online and offline, Smooth Fields' overlay.ini keys) and the Core Pack (index, install from the list and from a zip, backup, plugins copied, a stray file left out, uninstall, refusal over unknown files, a bad SHA-256, a damaged file), and the `--mod` option checks.
 
 ## [Patch 4.23.2] - key probe: you press every key

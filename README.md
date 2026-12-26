@@ -27,6 +27,11 @@ It never modifies the game's files, and it does not distribute the game or its a
 ## Features
 
 - **Mouse look:** mouse movement turns the camera left and right (`J`/`L`) and zooms it in and out (`I`/`K`) through the game's own camera keys, with adjustable sensitivity and optional inversion of the zoom direction.
+  **Playing through ChaosGate? Try Mouse Look & Buttons**, Xero's ChaosGate plugin, instead: it does this mouse look,
+  scroll zoom and the button bindings inside the game itself, so there is no helper to run, no Wayland worker or
+  password, and it works on Windows too. It reads your `config.json` by itself. Add Xero's plugin list
+  (`--add-mod-lists`, or **Run fix** in the checks) and install it in game (Insert, **All plugins**); see
+  [Xero's mods and the Core Pack](#xeros-mods-and-the-core-pack).
 - **Scroll zoom:** optionally moves zoom (`I`/`K`) from vertical mouse movement to the scroll wheel, so the mouse only turns the camera. Toggled in game with F9, with speed keys.
 - **Mouse buttons and extra keys** for the Circle, Cross, Square, and Triangle buttons, and for L1, R1, L2, R2, L3, and R3.
 - **Key probe** (`--probe-keys`): finds which keyboard key does what in the game, one key at a time.
@@ -104,7 +109,7 @@ chmod +x ReFragmented-Companion-4.23.2-x86_64.AppImage
 - The Wayland worker is installed from the AppImage the same way (`--reinstall-worker`). It is copied out first, because root can't read inside the AppImage, and it still runs with the system's `/usr/bin/python3` and python3-evdev.
 - Needs FUSE 2 (`libfuse2`) on most distributions. Without it, run `./ReFragmented-Companion-…AppImage --appimage-extract-and-run`, or set `APPIMAGE_EXTRACT_AND_RUN=1`.
 
-**Updates.** Once a day, when the game starts, the AppImage looks at the latest GitHub release of its repository for a file named `*x86_64.AppImage`. A newer one is downloaded next to the current one, checked against the SHA-256 GitHub publishes for it (nothing is installed without one), and swapped in for the next start. Only files from that repository's own releases are accepted.
+**Updates.** Once a day, when the game starts or the settings window opens, the AppImage looks at the latest GitHub release of its repository for a file named `*x86_64.AppImage`. A newer one is downloaded next to the current one, checked against the SHA-256 GitHub publishes for it (nothing is installed without one), and swapped in for the next start. Only files from that repository's own releases are accepted.
 
 ```bash
 ./ReFragmented-Companion-…AppImage --check-update            # is there a newer release?
@@ -172,10 +177,13 @@ Command-line equivalents:
 | Check installation | `--check-only` |
 | Full cleanup | `--cleanup` (asks in the terminal), or `--cleanup --yes` |
 | Remove passwordless rule | `--remove-passwordless` |
+| Remove worker (Home, with Mouse Look & Buttons) | `--uninstall-worker` |
 | Game settings, Apply to game | `--set-game-setting KEY=VALUE` (repeatable); `--game-settings` lists them |
 | Home: client and server | `--game-status` |
 | First run tab | `--first-run`; single steps `--init-prefix`, `--install-dotnet48`, `--install-xlib`, `--reinstall-worker`, `--create-shortcuts`, `--save-defaults --check-only` |
 | Key and mouse bindings switches | `--x11-input`/`--no-x11-input`, `--wayland-input`/`--no-wayland-input` |
+| Start the helper even with Mouse Look & Buttons on | `--helper-input` (not remembered) |
+| Start without the input helper / Wayland worker this time only | `--no-input-once` (not remembered; `--no-wayland-input` saves it off) |
 | Updates (Tools) | `--auto-update`/`--no-auto-update`, `--update-repo OWNER/NAME`, `--check-update`, `--update` |
 | Plugin manager key | `--chaosgate-keys` lists the keys; `--chaosgate-ini overlay.toggle_key=F10` |
 | ChaosGate tab | `--launch-with`, `--chaosgate-dir`, `--install-chaosgate`, `--install-dotnet`, `--chaosgate-status`, `--chaosgate-plugins`, `--chaosgate-enable`/`--chaosgate-disable NAME`, `--chaosgate-install-plugin ZIP`, `--chaosgate-add-repo`/`--chaosgate-remove-repo URL`, `--chaosgate-ini`; Xero's mods: `--mods`, `--mod NAME --mod-action ...`, `--add-mod-lists`, `--core-pack-*` |
@@ -221,7 +229,7 @@ python3 refragmented-linux.py --save-only --launch-with chaosgate
 python3 refragmented-linux.py                            # ChaosGate opens: press Play; Insert in game opens the plugin manager
 ```
 
-- `--install-chaosgate [DIR]` unpacks into `<prefix>/drive_c/ChaosGate` unless you name a folder (never inside the game folder, where ChaosGate refuses to run). Running it again updates ChaosGate and keeps its `data` folder (settings, login, plugins). Without network access, download the zip yourself and pass `--chaosgate-zip FILE`. ChaosGate also updates itself.
+- `--install-chaosgate [DIR]` unpacks into `<prefix>/drive_c/ChaosGate` unless you name a folder. The folder must be new, empty, or already hold ChaosGate (its `ChaosGate.exe`); it is never the game folder, a folder inside it (where ChaosGate refuses to run), or a folder the game folder is in. Running it again updates ChaosGate: only the files the release has are replaced, one at a time, with the old ones kept aside until every file is in, and put back if anything fails. Other files in the folder are left alone, and in its `data` folder (settings, login, plugins) and `plugins-available` only missing files are added. Without network access, download the zip yourself and pass `--chaosgate-zip FILE`. ChaosGate also updates itself.
 - With `--launch-with chaosgate`, the helper starts ChaosGate instead of the official launcher, after pointing it at your game folder and checking for the .NET runtime. The input helper works the same. `--launch-with official` goes back.
 - The game's renderer must be **Vulkan** or **DirectX 12** for the overlay (`--set-game-setting backend=vulkan`). ChaosGate registers its Vulkan layer in the prefix; `"ChaosGate.exe" --wine-undo` in the same prefix removes that.
 - `--chaosgate-status` (and the **ChaosGate** group of `--check-files`) shows ChaosGate's version, the .NET runtime, its game folder, its plugins, whether ItemIcons, Fragment Ultrawide and the CRT plugin are on, ultrawide, and texture swaps, with a fix for each problem. Ultrawide needs **Aspect ratio** on **Widescreen (16:9)**; the check says so when it isn't.
@@ -232,7 +240,7 @@ python3 refragmented-linux.py                            # ChaosGate opens: pres
 
 ### Xero's mods and the Core Pack
 
-UI Suite, HUD Layout Editor, Virtual Hitboxes and Smooth Fields ([XeroOmega/ChaosGateMods-repo](https://github.com/XeroOmega/ChaosGateMods-repo)) get their own buttons on the **ChaosGate** tab (**Xero's mods**) and options:
+UI Suite, HUD Layout Editor, Virtual Hitboxes, Smooth Fields and Mouse Look & Buttons ([XeroOmega/ChaosGateMods-repo](https://github.com/XeroOmega/ChaosGateMods-repo)) get their own buttons on the **ChaosGate** tab (**Xero's mods**) and options:
 
 ```bash
 python3 refragmented-linux.py --add-mod-lists                         # their repo.json and repo-core.json, for Insert, All plugins
@@ -242,7 +250,24 @@ python3 refragmented-linux.py --mod HudEditor --mod-action editor     # open or 
 python3 refragmented-linux.py --mod UiSuite --mod-action backup       # zip its settings into data/companion-backups
 ```
 
-- `--mod NAME --mod-action ACTION`, NAME one of `UiSuite`, `HudEditor`, `VirtualHitboxes`, `SmoothFields`:
+- **Mouse Look & Buttons** does this helper's mouse look, scroll zoom and bindings inside the game (Windows too). It
+  imports your `config.json` by itself. While the game starts through ChaosGate with it installed and on, the
+  companion doesn't start the X11 helper or the Wayland worker (so nothing is pressed twice, and Wayland needs no
+  worker or password); `--helper-input` starts the helper anyway.
+  - The settings window tells you once, on the Home tab, that you no longer need input control outside the game, and
+    removes an installed Wayland worker (`--uninstall-worker`, which asks for your password in a terminal; later the
+    Home tab offers **Remove worker** while it is still there).
+  - While the mod is in use, the companion's own input control is off. The **Controls** and **Keys** tabs are put away:
+    **Tools**, **Companion input controls**, **Open input controls…** opens them in a window of their own (with a
+    note that they apply only without the mod). Tools' python-xlib and worker installs are greyed out, and
+    `--reinstall-worker` and `--install-xlib` say they aren't needed (`--helper-input` does them anyway). Switch the
+    mod off or remove it and the tabs come back in their place by themselves (an open window closes). Your saved
+    input settings are kept throughout.
+  - `--check-files` and the **Checks** tab list it in the **ChaosGate** group: on, on but not loaded (the game starts
+    with the official launcher), installed but off, or not installed. Not installed, they recommend it from Xero's
+    plugin list, `https://raw.githubusercontent.com/XeroOmega/ChaosGateMods-repo/main/repo.json` (**Run fix** adds the
+    list to ChaosGate; then install it in game: Insert, All plugins). The X11 and Wayland groups need nothing then.
+- `--mod NAME --mod-action ACTION`, NAME one of `UiSuite`, `HudEditor`, `VirtualHitboxes`, `SmoothFields`, `MouseLook`:
   `settings` opens its settings folder (Smooth Fields: `overlay.ini`), `docs` its readme, `backup` zips its settings,
   `reset` backs up and then puts it back to defaults (with the game closed; while it runs, HUD Layout Editor and
   Virtual Hitboxes reset their layouts themselves, after their own copy), `editor`, `editor-open` and `editor-close` its
@@ -259,6 +284,13 @@ python3 refragmented-linux.py --mod UiSuite --mod-action backup       # zip its 
 Not possible from the helper: drawing anything in game, installing official plugins outside the game (ChaosGate checks their signatures itself; use Insert), and converting texture packs to BC1/BC3 (ChaosGate's `tools/texpack-bc` does that on Windows). Keep Insert (or your `toggle_key`) out of the helper's key bindings so it reaches the plugin manager. Under Proton with Vulkan, ChaosGate's HD text can flicker in chat; DirectX 12, or chat font Type 2 or 3, avoids it.
 
 ## Controls
+
+> **Tip: Mouse Look & Buttons.** If you start the game through ChaosGate, Xero's **Mouse Look & Buttons** plugin gives
+> you the mouse look, scroll zoom and bindings below inside the game, with nothing running outside it (no X11 helper,
+> no Wayland worker or password; Windows too), and takes over your saved settings from `config.json`. Add Xero's
+> plugin list with `--add-mod-lists` (or **Run fix** in the checks), then install it in game from Insert, **All
+> plugins**. While it is installed and on, the companion leaves the input to it; see
+> [Xero's mods and the Core Pack](#xeros-mods-and-the-core-pack).
 
 | Input | Action |
 | --- | --- |

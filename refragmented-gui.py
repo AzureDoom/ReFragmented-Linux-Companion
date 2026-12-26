@@ -304,8 +304,12 @@ def find_terminal() -> list[str] | None:
 
 
 def in_terminal(terminal: list[str], command: list[str]) -> list[str]:
+    """The command in a terminal window that closes by itself when it succeeds (after a moment, to see it finish) and
+    stays open on an error until Enter, so the error can be read."""
     script = (f"{shlex.join(command)}; status=$?; echo; "
-              "echo \"Finished (exit status $status). Press Enter to close this window.\"; read -r _")
+              "if [ $status -eq 0 ]; then echo \"Finished. This window closes by itself.\"; sleep 2; "
+              "else echo \"Failed (exit status $status). Press Enter to close this window.\"; read -r _; fi; "
+              "exit $status")
     return terminal + ["bash", "-c", script]
 
 
@@ -461,19 +465,31 @@ def screen_size(run=_run_quiet) -> str | None:
     return f"{match.group(1)}x{match.group(2)}" if match else None
 
 
+CONTROLS_TAB, KEYS_TAB = "  Controls  ", "  Keys  "
+MOD_INPUT_NOTICE = "mod-input"  # the one-time note that Mouse Look & Buttons makes the companion's input unneeded
 SERVER_REFRESH_MS = 600_000  # the Home tab checks the game server again this often (and once at start)
 WORKER_REFRESH_MS = 60_000   # ...and whether the worker still needs a reinstall
 
 
-def worker_notice(rf, backend: str) -> tuple[str, str]:
-    """(warning, button text) for the Home tab when the Wayland worker needs (re)installing, else ("", "")."""
+def worker_notice(rf, backend: str, by_mod: bool = False, wayland_input: bool = True) -> tuple[str, str]:
+    """(warning, button text) for the Home tab when the Wayland worker needs (re)installing, else ("", "").
+    While Xero's Mouse Look & Buttons does the input in game (by_mod) the worker isn't needed: then only an
+    installed worker is mentioned, with a button to remove it. With the Wayland bindings off (wayland_input) a
+    missing worker isn't mentioned either."""
+    if by_mod:
+        if rf.is_wayland_worker_installed():
+            return ("Mouse Look & Buttons does the keys and mouse inside the game, so the Wayland input worker is no "
+                    "longer needed. Removing it asks for your password in a terminal.", "Remove worker")
+        return "", ""
     installed = rf.installed_worker_version()
     if installed is not None and installed != rf.WORKER_VERSION:
         return (f"The Wayland input worker is version {installed}, and this companion needs {rf.WORKER_VERSION}. "
                 "Reinstall it once; it asks for your password in a terminal.", "Reinstall worker")
-    if installed is None and rf.resolve_backend(backend) == "evdev":
+    if installed is None and rf.resolve_backend(backend) == "evdev" and wayland_input:
         return ("On Wayland, mouse look and the helper's keys need the input worker, which isn't installed. "
-                "Installing asks for your password in a terminal.", "Install worker")
+                "Installing asks for your password in a terminal. Or start without Wayland input handling: "
+                "Turn off saves that for future starts (Controls tab: Wayland key and mouse bindings).",
+                "Install worker")
     return "", ""
 
 
@@ -1298,6 +1314,15 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             self.console.pack(side="left", fill="both", expand=True)
             cbar.pack(side="right", fill="y")
             self.output_shown = False
+            self.input_areas: list = []    # the Tools installs, greyed out while Mouse Look & Buttons does the input
+            self.input_banners: list = []
+            # The window Tools opens with the Controls and Keys pages: a frame of the notebook (so the pages can move
+            # into it) that Tk shows as a window of its own (wm manage).
+            self.input_holder = tk.Frame(self.notebook, bg=c["bg"])
+            self.input_tabs = ttk.Notebook(self.input_holder)
+            self.input_tabs.pack(fill="both", expand=True)
+            self.input_window_open = False
+            self.input_locked = None  # a rebuilt window (theme change) shows the mod's state again
             self.build_home()
             self.build_first_run()
             self.build_controls()
@@ -1326,13 +1351,18 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
 
         def build_controls(self):
             tab = ScrollFrame(self.notebook)
-            self.notebook.add(tab, text="  Controls  ")
+            self.notebook.add(tab, text=CONTROLS_TAB)
+            self.controls_tab = tab
             grid = tab.inner
             grid.columnconfigure(0, weight=1, uniform="col")
             grid.columnconfigure(1, weight=1, uniform="col")
 
+            banner = self.mod_input_banner(grid)
+            banner.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 18))
+            banner._grid = True
+            banner.grid_remove()
             look = self.card(grid, "Mouse look", "F8 in game turns mouse look on and off.")
-            look.grid(row=0, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
+            look.grid(row=1, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
             self.slider_row(look.body, "sensitivity", "Mouse sensitivity",
                             "How far the camera turns for a mouse movement.")
             self.toggle_row(look.body, "invert_y", "Invert up/down",
@@ -1350,7 +1380,7 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             ])
 
             right = ttk.Frame(grid, style="Bg.TFrame")
-            right.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(9, 0))
+            right.grid(row=1, column=1, rowspan=2, sticky="nsew", padx=(9, 0))
             scroll = self.card(right, "Scroll wheel", "F9 in game moves zoom to the scroll wheel; "
                                                       "Shift+F9 / Ctrl+F9 scroll faster / slower.")
             scroll.pack(fill="x", pady=(0, 18))
@@ -1371,7 +1401,7 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             del row
 
             keys = self.card(grid, "Keyboard", "Your own presses of the game's keys (I/J/K/L/X/Z/F/M).")
-            keys.grid(row=1, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
+            keys.grid(row=2, column=0, sticky="nsew", padx=(0, 9), pady=(0, 18))
             self.segment_row(keys.body, "block_real_keys", "Block real game keys", [
                 ("off", "Off", "Your real key presses reach the game as usual."),
                 ("mouselook", "In mouse look", "Blocked only while mouse look is on, so chat still works "
@@ -1379,15 +1409,32 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 ("always", "Always", "Blocked whenever the game has focus. The helper's own presses still work."),
             ])
             self.cli_label = ttk.Label(grid, text="", style="BgMuted.TLabel", wraplength=1000, justify="left")
-            self.cli_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
+            self.cli_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
             grid.bind("<Configure>", lambda e: self.cli_label.configure(wraplength=max(400, e.width - 10)), add="+")
+
+        def mod_input_banner(self, parent):
+            """The note over the input settings while Mouse Look & Buttons does the input in game."""
+            box = ttk.Frame(parent, style="Card.TFrame", padding=(18, 12, 18, 12))
+            ttk.Label(box, text="🖱", style="CardBold.TLabel").pack(side="left", padx=(0, 12))
+            text = ttk.Label(box, text="Mouse Look & Buttons is on in ChaosGate: it does mouse look, scroll zoom and "
+                                       "your bindings inside the game, so the companion's own input control is off and "
+                                       "these settings aren't used now. They apply again if you switch the mod off in "
+                                       "game or start the game with the official launcher.", style="Card.TLabel",
+                             wraplength=900, justify="left")
+            text.pack(side="left", fill="x", expand=True)
+            box.bind("<Configure>", lambda e: text.configure(wraplength=max(300, e.width - 80)), add="+")
+            self.input_banners.append(box)
+            return box
 
         def build_keys(self):
             tab = ScrollFrame(self.notebook)
-            self.notebook.add(tab, text="  Keys  ")
+            self.notebook.add(tab, text=KEYS_TAB)
+            self.keys_tab = tab
             inner = tab.inner
             top = ttk.Frame(inner, style="Bg.TFrame")
             top.pack(fill="x", pady=(0, 10))
+            banner = self.mod_input_banner(inner)
+            banner._before = top
             ttk.Label(top, text="Choose which keys and mouse buttons trigger each action. "
                                 "Click + to add one (press it, or pick it from a list), × to remove one.",
                       style="BgMuted.TLabel").pack(side="left")
@@ -1624,7 +1671,20 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 button = ttk.Button(grid, text=text, command=command, style=style)
                 button.grid(row=row, column=0, sticky="ew", pady=3)
                 self.tool_buttons.append(button)
+                if text in ("Install python-xlib (no root)", "Reinstall Wayland worker"):
+                    self.input_areas.append(button)
 
+            self.input_card = self.card(inner, "Companion input controls", "Mouse Look & Buttons does the input inside "
+                                        "the game, so the Controls and Keys pages are kept here.")
+            self.input_card.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(18, 0))
+            ttk.Label(self.input_card.body, text="The companion's own mouse look, scroll zoom and key bindings, used "
+                                                 "only without the mod (or with the official launcher, or "
+                                                 "--helper-input). The pages go back to their tabs by themselves when "
+                                                 "the mod is switched off or removed.", style="Muted.TLabel",
+                      wraplength=900, justify="left").pack(anchor="w")
+            ttk.Button(self.input_card.body, text="Open input controls…", style="Accent.TButton",
+                       command=self.open_input_window).pack(anchor="w", pady=(10, 0))
+            self.input_card.grid_remove()
             pw = self.card(inner, "Passwordless worker start", "The optional sudo rule from --install-passwordless.")
             pw.grid(row=1, column=0, sticky="nsew", padx=(0, 9), pady=(18, 0))
             self.pw_text = ttk.Label(pw.body, text="", style="Muted.TLabel", wraplength=380, justify="left")
@@ -1729,7 +1789,8 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
         def apply_theme(self):
             """Restyle the whole window for the chosen theme, keeping unsaved edits."""
             rf.update_saved_settings({"gui_theme": None if self.theme.get() == "system" else self.theme.get()})
-            values, tab, output = self.collect(), self.notebook.index("current"), self.output_shown
+            values, output = self.collect(), self.output_shown
+            tab = self.notebook.tab(self.notebook.select(), "text")  # by its title: the rebuilt tabs are new widgets
             log_text = self.console.get("1.0", "end-1c")
             game_texts = self.game_settings_texts()
             c.clear()
@@ -1753,7 +1814,9 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             self.show_home_status()
             self.show_passwordless()
             self.refresh_chaosgate()
-            self.notebook.select(tab)
+            for t in self.notebook.tabs():
+                if self.notebook.tab(t, "text") == tab and self.notebook.tab(t, "state") != "hidden":
+                    self.notebook.select(t)
             self.console.insert("end", log_text + ("\n" if log_text else ""))
             if output:
                 self.toggle_output(True)
@@ -2240,8 +2303,11 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             self.home_worker.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 18))
             ttk.Label(self.home_worker, text="⚠", style="Warn.TLabel").pack(side="left", padx=(0, 12))
             self.home_worker_button = ttk.Button(self.home_worker, text="Reinstall worker", style="Accent.TButton",
-                                                 command=self.reinstall_worker)
+                                                 command=self.worker_button)
             self.home_worker_button.pack(side="right", padx=(12, 0))
+            # With the worker missing: start without Wayland input handling from now on (saved).
+            self.home_worker_off = ttk.Button(self.home_worker, text="Turn off Wayland input",
+                                              command=self.wayland_input_off)
             self.home_worker_text = ttk.Label(self.home_worker, text="", style="Card.TLabel", wraplength=760,
                                               justify="left")
             self.home_worker_text.pack(side="left", fill="x", expand=True)
@@ -2286,13 +2352,13 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 self.home_setup[key] = ttk.Label(table, text="", style="Card.TLabel")
                 self.home_setup[key].grid(row=row, column=1, sticky="w", pady=3)
             ttk.Button(setup.body, text="Open Game & runner", style="Small.TButton",
-                       command=lambda: self.notebook.select(4)).pack(anchor="e", pady=(8, 0))
+                       command=lambda: self.notebook.select(self.game_tab)).pack(anchor="e", pady=(8, 0))
             self.show_home_status()
 
         def refresh_home_setup(self):
             """Fill the Home tab's Setup table from the saved settings (what Launch game uses)."""
             values = self.saved_values
-            runner = prefix = install = None
+            runner = prefix = install = _settings = None
             try:
                 _settings, runner, prefix, install = self.resolve(values)
             except rf.ToolError as exc:
@@ -2308,17 +2374,125 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             self.home_setup["launcher"].configure(text="ChaosGate (plugins, HD textures, ultrawide)" if gate
                                                   else "The official launcher")
             backend = values.get("backend", "auto")
-            self.home_setup["backend"].configure(text={"auto": "Automatic"}.get(backend, backend))
+            self.input_by_mod = _settings is not None and prefix is not None and rf.mod_input_on(_settings, prefix)
+            self.home_setup["backend"].configure(text="Mouse Look & Buttons, in game (no helper or worker needed)"
+                                                 if self.input_by_mod else {"auto": "Automatic"}.get(backend, backend))
             self.home_runs.configure(text=("Ready: " + self.home_setup["runner"].cget("text"))
                                      if runner is not None else "No runner found yet")
             self.refresh_worker_state()
+            self.apply_input_lock()
+            if self.input_by_mod and not rf.notice_seen(MOD_INPUT_NOTICE):
+                self.root.after(300, self.mod_input_notice)
+
+        def mod_input_notice(self):
+            """Once: with Mouse Look & Buttons, the companion's input control outside the game isn't needed."""
+            if rf.notice_seen(MOD_INPUT_NOTICE) or not getattr(self, "input_by_mod", False):
+                return
+            rf.mark_notice_seen(MOD_INPUT_NOTICE)
+            worker = rf.is_wayland_worker_installed()
+            self.notebook.select(0)
+            text = ("Mouse Look & Buttons is on in ChaosGate. It does mouse look (F8), scroll zoom (F9) and your key "
+                    "and mouse bindings inside the game, on X11 and Wayland alike, so you no longer need input "
+                    "control outside the game.\n\n"
+                    "The companion's own input control is off while the mod is in use: the X11 helper and the Wayland "
+                    "worker aren't started. The Controls and Keys pages are put away on the Tools tab (Open input "
+                    "controls), and come back to their tabs by themselves if you switch the mod off or remove it. Your "
+                    "settings are kept.")
+            if worker:
+                text += ("\n\nThe Wayland input worker is installed and isn't needed any more, so it is removed now. "
+                         "That asks for your password in a terminal.")
+            self.info("Input is now done in game", text, parent=self.root)
+            if worker:
+                self.uninstall_worker()
+
+        def apply_input_lock(self):
+            """While Mouse Look & Buttons does the input in game: the Controls and Keys tabs are hidden (Tools opens
+            them in a window of their own), with a note on them, and the Tools tab's python-xlib and worker installs
+            are greyed out. Without the mod everything is back where it was, the window closed."""
+            locked = bool(getattr(self, "input_by_mod", False))
+            if not locked and self.input_window_open:
+                self.close_input_window()
+            self.sync_input_tabs()
+            if locked == getattr(self, "input_locked", None):
+                return
+            self.input_locked = locked
+            for widget in self.input_areas:
+                with contextlib.suppress(tk.TclError):
+                    widget.state(["disabled"] if locked else ["!disabled"])
+            if locked:
+                self.input_card.grid()
+            else:
+                self.input_card.grid_remove()
+            for banner in self.input_banners:
+                gridded = getattr(banner, "_grid", False)
+                if locked:
+                    if gridded:
+                        banner.grid()
+                    else:
+                        banner.pack(fill="x", pady=(0, 12), before=banner._before)
+                elif gridded:
+                    banner.grid_remove()
+                else:
+                    banner.pack_forget()
+
+        def sync_input_tabs(self):
+            """Hide the Controls and Keys tabs while the mod does the input (unless they're in their window)."""
+            if self.input_window_open:
+                return
+            hide = bool(getattr(self, "input_by_mod", False))
+            for tab in (self.controls_tab, self.keys_tab):
+                state = self.notebook.tab(tab, "state")
+                if hide and state != "hidden":
+                    if self.notebook.select() == str(tab):
+                        self.notebook.select(self.tools_tab)
+                    self.notebook.hide(tab)
+                elif not hide and state == "hidden":
+                    self.notebook.add(tab)  # shown again, in its place
+
+        def open_input_window(self):
+            """The Controls and Keys pages in a window of their own (they leave the main window while it's open)."""
+            holder = self.input_holder
+            if self.input_window_open:
+                self.root.tk.call("wm", "deiconify", holder)
+                holder.tkraise()
+                return
+            for tab in (self.controls_tab, self.keys_tab):
+                self.notebook.forget(tab)
+            self.input_tabs.add(self.controls_tab, text=CONTROLS_TAB)
+            self.input_tabs.add(self.keys_tab, text=KEYS_TAB)
+            self.root.wm_manage(holder)
+            wm = lambda *a: self.root.tk.call("wm", a[0], holder, *a[1:])
+            wm("title", "Companion input controls")
+            wm("geometry", f"{min(1200, self.root.winfo_width())}x{min(820, self.root.winfo_height())}")
+            wm("protocol", "WM_DELETE_WINDOW", self.root.register(self.close_input_window))
+            with contextlib.suppress(tk.TclError):
+                wm("transient", self.root)
+            self.input_window_open = True
+
+        def close_input_window(self):
+            """Put the pages back into their tabs (hidden again while the mod does the input)."""
+            if not self.input_window_open:
+                return
+            for tab in (self.controls_tab, self.keys_tab):
+                self.input_tabs.forget(tab)
+            self.root.wm_forget(self.input_holder)
+            at = self.notebook.index(self.first_tab) + 1
+            self.notebook.insert(at, self.controls_tab, text=CONTROLS_TAB)
+            self.notebook.insert(at + 1, self.keys_tab, text=KEYS_TAB)
+            self.input_window_open = False
+            self.sync_input_tabs()
 
         def refresh_worker_state(self):
             """Show the Home tab's worker warning when the Wayland worker needs installing or reinstalling."""
-            text, button = worker_notice(rf, self.saved_values.get("backend", "auto"))
+            text, button = worker_notice(rf, self.saved_values.get("backend", "auto"), getattr(self, "input_by_mod", False),
+                                         bool(self.saved_values.get("wayland_input", True)))
             if text:
                 self.home_worker_text.configure(text=text)
                 self.home_worker_button.configure(text=button)
+                if button == "Install worker":
+                    self.home_worker_off.pack(side="right", padx=(12, 0), after=self.home_worker_button)
+                else:
+                    self.home_worker_off.pack_forget()
                 self.home_worker.grid()
             else:
                 self.home_worker.grid_remove()
@@ -3174,6 +3348,26 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                 self.log("Copied to the clipboard.", "note")
 
         # Running the command line
+        def start_auto_update(self):
+            """The AppImage's daily update check (Update automatically, on the Tools tab), also when it opens only
+            this window: in the background, its lines in the output pane once it is done."""
+            lines: list[tuple[str, bool]] = []
+            with contextlib.suppress(OSError, ValueError, rf.ToolError):
+                settings = rf.merge_settings(rf.build_parser().parse_args([]), rf.load_saved_config())
+                self.update_thread = rf.auto_update(settings, report=lambda line, err: lines.append((line, err)))
+            if getattr(self, "update_thread", None) is None:
+                return
+
+            def poll():
+                if self.update_thread.is_alive():
+                    self.root.after(500, poll)
+                    return
+                for line, err in lines:
+                    self.log(line, "err" if err else "note")
+                if any(not err for _line, err in lines):  # news (an update), not an offline check
+                    self.toggle_output(True)
+            self.root.after(500, poll)
+
         def log(self, text: str, tag: str | None = None):
             self.console.insert("end", text + "\n", (tag,) if tag else ())
             self.console.see("end")
@@ -3292,12 +3486,15 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                                                    parent=self.root)
                 if answer is None or (answer and not self.save()):
                     return
-            if self.run_in_terminal([], "The game and the helper"):
+            extra = self.worker_gate()
+            if extra is None:
+                return
+            if self.run_in_terminal(extra, "The game and the helper"):
                 return
             # No terminal app: start it detached, writing only its own log, and follow that log here
             # while this window is open. Closing the window doesn't stop the game.
             env = dict(os.environ, PYTHONUNBUFFERED="1", **{rf.LOG_ONLY_ENV: "1"})
-            subprocess.Popen(self.companion_cmd(["--non-interactive"]), stdin=subprocess.DEVNULL,
+            subprocess.Popen(self.companion_cmd(["--non-interactive", *extra]), stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                              cwd=str(companion.parent), env=env)
             self.toggle_output(True)
@@ -3312,6 +3509,80 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
             else:
                 self.log(f"$ python3 {COMPANION_NAME} --non-interactive   (no terminal app found, and logs are "
                          "off, so its output isn't shown)", "cmd")
+
+        def worker_button(self):
+            if self.home_worker_button.cget("text") == "Remove worker":
+                self.uninstall_worker()
+            else:
+                self.reinstall_worker()
+
+        def wayland_input_off(self) -> bool:
+            """Wayland key and mouse bindings off, saved for future starts (the Controls tab's switch turns them on)."""
+            if not rf.update_saved_setting("wayland_input", False):
+                self.error("Wayland input", f"Couldn't save the setting to {rf.CONFIG_PATH}.", parent=self.root)
+                return False
+            self.saved_values["wayland_input"] = False
+            with contextlib.suppress(KeyError, tk.TclError):
+                self.vars["wayland_input"].set(False)
+            self.log("Wayland key and mouse bindings turned off for future starts (Controls tab turns them on).", "note")
+            self.refresh_worker_state()
+            return True
+
+        def worker_gate(self) -> list[str] | None:
+            """Before Launch game on Wayland with the worker missing: what to do instead. Returns extra companion
+            arguments ([] for none) or None when the launch is cancelled."""
+            values = self.saved_values
+            if (not values.get("wayland_input", True) or rf.resolve_backend(values.get("backend", "auto")) != "evdev"
+                    or getattr(self, "input_by_mod", False) or rf.is_wayland_worker_installed()):
+                return []
+            mod_off = False
+            home = None
+            try:
+                settings, _runner, prefix, _install = self.resolve(values)
+                if settings.launch_with == "chaosgate" and rf.mod_input_state(
+                        prefix, settings.launch_with, settings.chaosgate_dir) == "off":
+                    folder = rf.find_chaosgate(prefix, settings.chaosgate_dir)
+                    home = rf.chaosgate_home(folder, prefix) if folder is not None else None
+                    mod_off = home is not None
+            except rf.ToolError:
+                pass
+            text = "The Wayland input worker isn't installed. On Wayland the companion needs it for mouse look and " \
+                   "its keys."
+            buttons: list[tuple[str, str]] = []
+            if mod_off:
+                text += ("\n\nMouse Look & Buttons is installed in ChaosGate but switched off. Switched on, it does "
+                         "the keys and mouse inside the game and no worker is needed.")
+                buttons.append(("Switch Mouse Look on", "mod"))
+            text += ("\n\nOr install the worker (asks for your password in a terminal), or start without Wayland "
+                     "input handling: this time only, or from now on (saved; the Controls tab's \"Wayland key and "
+                     "mouse bindings\" turns it back on).")
+            buttons += [("Install worker", "install"), ("Start without, once", "once"),
+                        ("Start without, keep off", "off"), ("Cancel", "cancel")]
+            choice = self.message("Wayland input worker", text, "warn", tuple(buttons), default=buttons[0][1])
+            if choice == "mod":
+                try:
+                    rf.set_chaosgate_plugin_enabled(home, rf.MOD_INPUT_PLUGIN, True)
+                except (OSError, ValueError) as exc:
+                    self.error("Mouse Look & Buttons", f"Couldn't switch it on: {exc}", parent=self.root)
+                    return None
+                self.log("Mouse Look & Buttons switched on in ChaosGate.", "note")
+                self.refresh_home_setup()
+                return []
+            if choice == "install":
+                self.reinstall_worker()
+                self.info("Wayland input worker", "The installer runs in a terminal. Press Launch game again once "
+                                                  "it has finished.", parent=self.root)
+                return None
+            if choice == "once":
+                return ["--no-input-once"]
+            if choice == "off":
+                return [] if self.wayland_input_off() else None
+            return None
+
+        def uninstall_worker(self):
+            if not self.run_in_terminal(["--uninstall-worker"], "Removing the Wayland worker"):
+                self.info("Remove worker", "This needs sudo, so run it in a terminal:\n\n"
+                                           f"python3 {companion} --uninstall-worker", parent=self.root)
 
         def reinstall_worker(self):
             if not self.run_in_terminal(["--reinstall-worker"], "The worker installer"):
@@ -3384,6 +3655,7 @@ def run_gui(rf, companion: Path, theme: str | None = None) -> int:
                     "4.23). They now start the game; try the shortcut again. Updated: "
                     + ", ".join(str(p) for p in repaired), "note")
     run_gui.app = app  # for tests
+    app.start_auto_update()
     if os.environ.get("REFRAGMENTED_GUI_TEST"):
         app._test_mode = True
         return app

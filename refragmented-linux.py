@@ -2243,7 +2243,8 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None, assume_yes: b
     print("  5. Remove ReFragmented non-Steam game shortcuts from Steam (shortcuts.vdf)")
     print(f"  6. Remove python-xlib installed with --install-xlib ({USER_LIBS}) if present")
     print(f"  7. Delete key probe results ({PROBE_PATH}) if present")
-    print("  8. Delete the downloaded winetricks copy, the update-check note and the AppImage's icon copy if present")
+    print("  8. Delete the downloaded winetricks copy, the update-check and notice notes and the AppImage's icon copy "
+          "if present")
     print("Note: Your Wine/Proton prefix and game files will NOT be deleted.\n")
 
     if assume_yes:
@@ -2269,7 +2270,7 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None, assume_yes: b
     if is_file(PROBE_PATH):
         PROBE_PATH.unlink()
         print(f"Removed key probe results: {PROBE_PATH}")
-    for extra in (WINETRICKS_COPY, UPDATE_CHECK_FILE, APPIMAGE_ICON_COPY):
+    for extra in (WINETRICKS_COPY, UPDATE_CHECK_FILE, NOTICES_FILE, APPIMAGE_ICON_COPY):
         if is_file(extra) and not is_symlink(extra):
             extra.unlink()
             print(f"Removed: {extra}")
@@ -3014,7 +3015,14 @@ def file_report(prefix: Path, install: Path, runner: Runner | None,
     g = "ChaosGate"
     for status, item, detail, fix in chaosgate_report(prefix, install, find_chaosgate(prefix, chaosgate_dir),
                                                       runner, launch_with):
-        add(g, status, item, detail, fix)
+        run, terminal = (), False
+        if item == MOD_INPUT_WORKER_ITEM:
+            run, terminal = companion_argv("--uninstall-worker"), True
+        elif item == MOD_INPUT_ITEM and "--chaosgate-add-repo" in fix:
+            run = companion_argv("--chaosgate-add-repo", MOD_INPUT_LIST)
+        elif item == MOD_INPUT_ITEM and "--launch-with" in fix:
+            run = companion_argv("--save-only", "--launch-with", "chaosgate")
+        add(g, status, item, detail, fix, run, terminal)
 
     # --- Shortcuts and logs ---
     g = "Shortcuts and logs"
@@ -3096,7 +3104,7 @@ def file_report(prefix: Path, install: Path, runner: Runner | None,
             first = ""
         add(g, "warn", "Startup errors", f"a shortcut launch failed before logging started: {first}",
             f"read {STARTUP_LOG}; the fix is usually in it")
-    return checks + backend_checklist(backend)
+    return checks + backend_checklist(backend, mod_input_state(prefix, launch_with, chaosgate_dir) == "on")
 
 
 def find_tool(name: str) -> str | None:
@@ -3160,14 +3168,15 @@ LEGACY_SUDOERS = Path("/etc/sudoers.d/refragmented")
 LEGACY_UDEV_RULES = (Path("/etc/udev/rules.d/99-refragmented-uinput.rules"), Path("/etc/udev/rules.d/99-uinput.rules"))
 
 
-def backend_checklist(backend: str = "auto") -> list[FileCheck]:
+def backend_checklist(backend: str = "auto", by_mod: bool = False) -> list[FileCheck]:
     """What the X11 helper and the Wayland worker each need, with a fix for each missing part.
 
     Missing parts of the backend this session would use are problems; missing parts of the other one
     are only listed ("missing"), since they aren't needed here.
     """
     checks: list[FileCheck] = []
-    active = resolve_backend(backend)
+    # With Xero's Mouse Look & Buttons doing the input in game, neither backend is needed.
+    active = "none" if by_mod else resolve_backend(backend)
     session = detect_session()
 
     def add(group: str, needed: bool, ok: bool, item: str, detail: str, fix: str = "", optional: bool = False,
@@ -3183,7 +3192,9 @@ def backend_checklist(backend: str = "auto") -> list[FileCheck]:
     # X11 / XWayland
     g, need = "X11 / XWayland", active == "x11"
     where = "Steam Deck Gaming Mode (gamescope)" if in_gamescope_session() else f"{session} session"
-    checks.append(FileCheck("info", "Backend", f"this session uses the {'X11 helper' if need else 'Wayland worker'} "
+    used = ("neither (Mouse Look & Buttons does the input inside the game)" if by_mod
+            else f"the {'X11 helper' if need else 'Wayland worker'}")
+    checks.append(FileCheck("info", "Backend", f"this session uses {used} "
                             f"({where}{', SteamOS' if is_steamos() else ''})", g,
                             "" if backend == "auto" else f"chosen with --backend {backend}; "
                             f"{companion_command('--save-only', '--backend', 'auto')} picks it automatically"))
@@ -4700,6 +4711,9 @@ class XeroMod:
     needs_core: bool
     # Settings kept in overlay.ini instead of pluginConfigs: (section, keys).
     ini: tuple[str, tuple[str, ...]] | None = None
+    # The plugin it runs inside now (merged into another mod), or "" for a plugin of its own. Its settings folder and
+    # commands stay its own; installed and on follow that plugin.
+    host: str = ""
 
     @property
     def docs(self) -> str:
@@ -4709,8 +4723,10 @@ class XeroMod:
 XERO_MODS = {m.name.lower(): m for m in (
     XeroMod("UiSuite", "UI Suite", "", False, False),
     XeroMod("HudEditor", "HUD Layout Editor", "Ctrl+F7", True, True),
-    XeroMod("VirtualHitboxes", "Virtual Hitboxes", "Ctrl+F6", True, False),
+    # Part of the HUD Layout Editor from 1.7.3 (the separate plugin is retired).
+    XeroMod("VirtualHitboxes", "Virtual Hitboxes", "Ctrl+F6", True, True, host="HudEditor"),
     XeroMod("SmoothFields", "Smooth Fields", "", False, True, ("smoothfields", ("softness", "taps"))),
+    XeroMod("MouseLook", "Mouse Look & Buttons", "", False, False),
 )}
 
 
@@ -4807,7 +4823,7 @@ def xero_mod_states(folder: Path, home: Path) -> list[ModState]:
     plugins = {p.name.lower(): p for p in list_chaosgate_plugins(folder, home)}
     out = []
     for mod in XERO_MODS.values():
-        p = plugins.get(mod.name.lower())
+        p = plugins.get((mod.host or mod.name).lower())
         out.append(ModState(mod, bool(p and p.installed), bool(p and p.enabled), p.version if p else "",
                             mod_config_dir(home, mod)))
     return out
@@ -5246,27 +5262,148 @@ def latest_chaosgate_release(fetch=download) -> tuple[str, str, int, str]:
     raise ToolError(f"the latest ChaosGate release ({tag or 'unknown'}) has no ChaosGate-<version>.zip")
 
 
-def _copy_missing(source: Path, dest: Path) -> None:
-    """Copy files from source into dest that dest doesn't have yet; nothing in dest is replaced."""
-    for item in source.rglob("*"):
-        target = dest / item.relative_to(source)
-        if item.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-        elif not target.exists() and not target.is_symlink():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+def is_chaosgate_install(folder: Path) -> bool:
+    """A folder positively identified as ChaosGate: ChaosGate.exe (or its launcher) there is a Windows program."""
+    exe = chaosgate_exe(folder)
+    if exe is None or exe.is_symlink():
+        return False
+    try:
+        with open(exe, "rb") as handle:
+            return handle.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def chaosgate_target_problem(target: Path, install: Path, staging: Path | None = None) -> str:
+    """Why ChaosGate can't be installed or updated in target ('' when it can).
+
+    Only a new folder, an empty one, or a folder that already holds ChaosGate qualify, and never the game's
+    folder, a folder inside it, or a folder the game's folder is in. staging: the companion's own folder in
+    target, not counted.
+    """
+    target = target.expanduser().absolute()
+    real, game = target.resolve(), install.expanduser().absolute().resolve()
+    if real == game or real.is_relative_to(game):
+        return f"ChaosGate can't run from the game's folder; pick a folder outside {install}"
+    if game.is_relative_to(real):
+        return f"{target} holds the game's folder ({install}); pick a folder of its own for ChaosGate"
+    if target.is_symlink() and not target.exists():
+        return f"{target} is a link to nothing"
+    if not target.exists():
+        return ""
+    if not target.is_dir():
+        return f"{target} isn't a folder"
+    if is_chaosgate_install(target):
+        return ""
+    try:
+        empty = not any(p != staging for p in target.iterdir())
+    except OSError as exc:
+        return f"{target} can't be read ({exc})"
+    if empty:
+        return ""
+    return (f"{target} isn't empty and isn't a ChaosGate folder (no ChaosGate.exe there); pick a new or empty folder, "
+            "or the folder ChaosGate is already in")
+
+
+# Folders of the user's in a ChaosGate folder: files a release ships there are added, never replaced.
+CHAOSGATE_USER_DIRS = ("data", "plugins-available")
+
+
+class _StagedUpdate:
+    """Files moved into a folder one by one, the ones they replace kept aside, so it can all be undone."""
+
+    def __init__(self, target: Path):
+        self.target = target
+        self.backup = Path(tempfile.mkdtemp(prefix=".chaosgate-previous-", dir=target))
+        self.replaced: list[tuple[Path, Path]] = []   # (where, its old copy)
+        self.added: list[Path] = []
+        self.dirs: list[Path] = []
+
+    def _mkdirs(self, folder: Path) -> None:
+        missing = []
+        while not folder.exists() and not folder.is_symlink() and folder != self.target:
+            missing.append(folder)
+            folder = folder.parent
+        for item in reversed(missing):
+            item.mkdir()
+            self.dirs.append(item)
+
+    def put(self, source: Path, relative: Path, keep_existing: bool) -> None:
+        dest = self.target / relative
+        self._mkdirs(dest.parent)
+        if dest.exists() or dest.is_symlink():
+            if keep_existing:
+                return
+            old = self.backup / relative
+            old.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(dest, old)
+            self.replaced.append((dest, old))
+        else:
+            self.added.append(dest)
+        os.replace(source, dest)
+
+    def rollback(self) -> None:
+        for dest in reversed(self.added):
+            with contextlib.suppress(OSError):
+                dest.unlink()
+        for dest, old in reversed(self.replaced):
+            with contextlib.suppress(OSError):
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+                os.replace(old, dest)
+        for folder in reversed(self.dirs):
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        if not any(p.is_file() or p.is_symlink() for p in self.backup.rglob("*")):
+            shutil.rmtree(self.backup, ignore_errors=True)
+
+    def commit(self) -> None:
+        shutil.rmtree(self.backup, ignore_errors=True)
+
+
+def _plan_chaosgate_update(unpacked: Path, target: Path) -> list[tuple[Path, Path, bool]]:
+    """(file in the release, where it goes relative to target, keep an existing copy) for each file; ToolError
+    before anything changes if one can't go in place (a folder in its way, or a path that leads out of target)."""
+    root = target.resolve()
+    plan = []
+    for item in sorted(unpacked.rglob("*")):
+        if item.is_dir() and not item.is_symlink():
+            continue
+        relative = item.relative_to(unpacked)
+        user = relative.parts[0].lower() in CHAOSGATE_USER_DIRS
+        dest = target / relative
+        if not user:
+            # Every folder on the way must be a real folder inside target (no link leading elsewhere).
+            parent = dest.parent
+            while parent != target:
+                if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                    raise ToolError(f"{parent} is in the way of ChaosGate's {relative} (a link or a file); "
+                                    "nothing was changed")
+                parent = parent.parent
+            if not dest.parent.resolve().is_relative_to(root) and dest.parent.exists():
+                raise ToolError(f"{dest.parent} leads out of {target}; nothing was changed")
+        if dest.is_dir() and not dest.is_symlink():
+            if user:
+                continue
+            raise ToolError(f"{dest} is a folder where ChaosGate has a file; nothing was changed")
+        plan.append((item, relative, user))
+    return plan
 
 
 def install_chaosgate(target: Path, install: Path, fetch=download, zip_file: Path | None = None) -> str:
     """Download (or take zip_file) and unpack ChaosGate into target; keeps its data and plugin folders.
 
-    The download is checked against the SHA-256 GitHub publishes for the release file. ChaosGate
-    refuses to run from inside the game folder, so target can't be there.
+    The download is checked against the SHA-256 GitHub publishes for the release file. target must be new, empty,
+    or already hold ChaosGate, and can't be the game's folder, inside it, or hold it. An update replaces only the
+    files the release has, one by one, keeping the ones they replace until all are in (undone on any error); other
+    files in the folder stay, and in data/ and plugins-available/ only missing files are added.
     """
     target = target.expanduser().absolute()
-    if target.resolve().is_relative_to(install.resolve()):
-        raise ToolError(f"ChaosGate can't run from the game's folder; pick a folder outside {install}")
+    problem = chaosgate_target_problem(target, install)
+    if problem:
+        raise ToolError(problem)
     work = Path(tempfile.mkdtemp(prefix="chaosgate-"))
+    unpacked: Path | None = None
     try:
         if zip_file is None:
             version, url, size, sha = latest_chaosgate_release(fetch)
@@ -5291,23 +5428,39 @@ def install_chaosgate(target: Path, install: Path, fetch=download, zip_file: Pat
             strip = _common_top(members)
             if not any(m.filename[len(strip):] in CHAOSGATE_EXES for m in members):
                 raise ToolError("the zip has no ChaosGate.exe at its top; is it a ChaosGate release?")
-            unpacked = work / "unpacked"
+            # Unpacked on target's own disk (beside a new folder, inside an existing one), so every file then
+            # moves into place with a rename.
+            fresh = not target.exists()
+            if fresh:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            unpacked = Path(tempfile.mkdtemp(prefix=f".{target.name}.new-" if fresh else ".chaosgate-new-",
+                                             dir=target.parent if fresh else target))
             extract_zip(archive, members, unpacked, strip)
-        target.mkdir(parents=True, exist_ok=True)
-        # Program files are replaced; the user's data and plugin folders stay as they are.
-        for item in sorted(unpacked.iterdir()):
-            dest = target / item.name
-            if item.name.lower() in ("data", "plugins-available") and dest.exists():
-                if item.is_dir() and dest.is_dir() and not dest.is_symlink():
-                    _copy_missing(item, dest)  # files the release ships there never replace yours
-                continue
-            if dest.is_dir() and not dest.is_symlink():
-                shutil.rmtree(dest)
-            elif dest.exists() or dest.is_symlink():
-                dest.unlink()
-            shutil.move(str(item), dest)
+        # Checked again just before writing: nothing may have changed the folder meanwhile.
+        problem = chaosgate_target_problem(target, install, unpacked)
+        if problem:
+            raise ToolError(problem)
+        if fresh:
+            if target.exists() or target.is_symlink():
+                raise ToolError(f"{target} appeared while ChaosGate was being unpacked; nothing was changed")
+            os.replace(unpacked, target)
+            unpacked = None
+        else:
+            plan = _plan_chaosgate_update(unpacked, target)
+            update = _StagedUpdate(target)
+            try:
+                for source, relative, keep in plan:
+                    update.put(source, relative, keep)
+            except BaseException as exc:
+                update.rollback()
+                if isinstance(exc, OSError):
+                    raise ToolError(f"updating ChaosGate failed ({exc}); the folder was put back as it was") from None
+                raise
+            update.commit()
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        if unpacked is not None:
+            shutil.rmtree(unpacked, ignore_errors=True)  # the companion's own staging folder
     exe = chaosgate_exe(target)
     return f"ChaosGate {chaosgate_version(target) or ''} installed in {target} ({exe.name if exe else 'no exe?'})."
 
@@ -5570,6 +5723,29 @@ DEFAULT_UPDATE_REPO = "AzureDoom/ReFragmented-Linux-Companion"
 UPDATE_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 UPDATE_ASSET_RE = re.compile(r"[A-Za-z0-9._+-]*x86_64\.AppImage", re.IGNORECASE)
 UPDATE_CHECK_FILE = CONFIG_DIR / "update-check.json"
+# Notices the settings window shows once (kept apart from config.json, which saves rewrite).
+NOTICES_FILE = CONFIG_DIR / "notices.json"
+
+
+def notice_seen(name: str, path: Path | None = None) -> bool:
+    try:
+        data = json.loads((path or NOTICES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get(name) is True
+
+
+def mark_notice_seen(name: str, path: Path | None = None) -> None:
+    path = path or NOTICES_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if is_file(path) else {}
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[name] = True
+    with contextlib.suppress(OSError):
+        atomic_write_text(path, json.dumps(data, indent=2) + "\n", mode=0o600)
 UPDATE_CHECK_EVERY = 24 * 3600
 UPDATE_MAX = 512 * 1024 * 1024
 
@@ -5645,8 +5821,8 @@ def apply_update(info: UpdateInfo, image: Path, fetch=download) -> str:
     return f"Updated to {info.version}. It is used from the next start."
 
 
-def check_update(settings: Settings | None, install: bool, fetch=download, quiet: bool = False) -> int:
-    """--check-update / --update: report (and with install, apply) a newer AppImage release."""
+def check_update(settings: Settings | None, install: bool, fetch=download, quiet: bool = False, say=print) -> int:
+    """--check-update / --update: report (and with install, apply) a newer AppImage release; its lines to say."""
     repo = update_repo_of(settings)
     info = latest_update(repo, fetch)
     with contextlib.suppress(OSError):
@@ -5654,17 +5830,17 @@ def check_update(settings: Settings | None, install: bool, fetch=download, quiet
                                                          "latest": info.version if info else None}) + "\n")
     if info is None or not is_newer(info.version):
         if not quiet:
-            print(f"Up to date ({VERSION}; newest AppImage on {repo}: {info.version if info else 'none'}).")
+            say(f"Up to date ({VERSION}; newest AppImage on {repo}: {info.version if info else 'none'}).")
         return 0
-    print(f"Version {info.version} is available ({info.name} on github.com/{repo}; this is {VERSION}).", flush=True)
+    say(f"Version {info.version} is available ({info.name} on github.com/{repo}; this is {VERSION}).")
     image = appimage_path()
     if not install:
-        print(f"Install it with {companion_command('--update')}" if image else
+        say(f"Install it with {companion_command('--update')}" if image else
               "This copy isn't an AppImage; download the new release from GitHub.")
         return 0
     if image is None:
         raise ToolError("only the AppImage updates itself; download the new release from GitHub")
-    print(apply_update(info, image, fetch))
+    say(apply_update(info, image, fetch))
     return 0
 
 
@@ -5676,19 +5852,27 @@ def update_check_due(now: float | None = None) -> bool:
     return not isinstance(last, (int, float)) or (now or time.time()) - last >= UPDATE_CHECK_EVERY
 
 
-def auto_update(settings: Settings, background: bool = True) -> threading.Thread | None:
+def auto_update(settings: Settings, background: bool = True, report=None) -> threading.Thread | None:
     """Once a day, when running as the AppImage with automatic updates on, install a newer release for the
-    next start. It runs beside the launch, so a slow or missing network never delays the game."""
+    next start. It runs beside the launch (or the settings window), so a slow or missing network never delays
+    anything. report(line, is_error): where its lines go (the settings window); else printed, errors as warnings."""
     if appimage_path() is None or not settings.auto_update or not update_check_due():
         return None
+    # Claimed first, so a game started from the settings window at the same time doesn't check (and update) too.
+    with contextlib.suppress(OSError):
+        atomic_write_text(UPDATE_CHECK_FILE, json.dumps({"checked": int(time.time()), "latest": None}) + "\n")
 
     def work() -> None:
         try:
-            check_update(settings, install=True, quiet=True)
+            check_update(settings, install=True, quiet=True,
+                         say=(lambda line: report(line, False)) if report else lambda line: print(line, flush=True))
         except (ToolError, OSError, ValueError) as exc:
             with contextlib.suppress(OSError):  # try again tomorrow, not at every launch
                 atomic_write_text(UPDATE_CHECK_FILE, json.dumps({"checked": int(time.time()), "latest": None}) + "\n")
-            warn(f"update check: {exc}")
+            if report:
+                report(f"update check: {exc}", True)
+            else:
+                warn(f"update check: {exc}")
 
     if not background:
         work()
@@ -5704,11 +5888,75 @@ def input_enabled(settings: Settings, backend: str) -> bool:
     return settings.wayland_input if backend == "evdev" else settings.x11_input
 
 
-def run_game_only(ctx: GameContext, backend: str) -> None:
+# Xero's Mouse Look & Buttons plugin does the helper's job inside the game (on Windows too): with it installed and on
+# in ChaosGate, the helper isn't started, so no input is pressed twice and Wayland needs no worker.
+MOD_INPUT_PLUGIN = "MouseLook"
+
+
+# The plugin list Mouse Look & Buttons is in, which the checks recommend adding to ChaosGate.
+MOD_INPUT_LIST = XERO_MODS_RAW + "repo.json"
+
+
+def mod_input_state(prefix: Path, launch_with: str, chaosgate_dir: Path | None) -> str:
+    """Mouse Look & Buttons: "on" (installed, enabled, and the game starts through ChaosGate, so it runs), "official"
+    (on in ChaosGate, but the game starts with the official launcher), "off" (installed, switched off), "missing"
+    (not installed) or "no-chaosgate"."""
+    folder = find_chaosgate(prefix, chaosgate_dir)
+    if folder is None:
+        return "no-chaosgate"
+    home = chaosgate_home(folder, prefix)
+    if not any(p.name.lower() == MOD_INPUT_PLUGIN.lower() for p in safe_listdir(home / "plugins") if is_dir(p)):
+        return "missing"
+    try:
+        state = load_chaosgate_state(home)
+    except ValueError:
+        return "off"
+    enabled = _ci_get(state, "Enabled", []) or []
+    if not (isinstance(enabled, list) and any(isinstance(x, str) and x.lower() == MOD_INPUT_PLUGIN.lower() for x in enabled)):
+        return "off"
+    return "on" if launch_with == "chaosgate" else "official"
+
+
+def mod_input_on(settings: Settings, prefix: Path) -> bool:
+    """The game starts through ChaosGate with Mouse Look & Buttons installed and enabled: it does the keys and mouse
+    in game, so the companion's own input control (the X11 helper, the Wayland worker) is off."""
+    return mod_input_state(prefix, settings.launch_with, settings.chaosgate_dir) == "on"
+
+
+def mod_input_refuses(args: argparse.Namespace, option: str) -> bool:
+    """For the input setup commands: True (after saying why) while Mouse Look & Buttons does the input, unless
+    --helper-input asks for the companion's input anyway."""
+    if getattr(args, "helper_input", False):
+        return False
+    try:
+        settings, _runner, prefix, _install = resolve_paths_quietly(args)
+    except ToolError:
+        return False
+    if not mod_input_on(settings, prefix):
+        return False
+    print(f"{option}: not needed. Mouse Look & Buttons is on in ChaosGate and does mouse look, scroll zoom and your "
+          "bindings inside the game, so the companion's input control outside the game (the X11 helper, the "
+          "Wayland worker) is off. Add --helper-input to do it anyway.", flush=True)
+    return True
+
+
+def run_game_only(ctx: GameContext, backend: str, by_mod: bool = False, once: bool = False) -> None:
     """Start the game with the helper's key and mouse bindings off, and wait until it closes."""
     which = "Wayland" if backend == "evdev" else "X11"
-    print(f"{which} key and mouse bindings are off (--no-{'wayland' if backend == 'evdev' else 'x11'}-input), so "
-          "the game starts without the input helper. Ctrl+C here exits.", flush=True)
+    if once:
+        print(f"Starting without the {which} input control this time (--no-input-once); your saved setting is "
+              "unchanged. Ctrl+C here exits.", flush=True)
+    elif by_mod:
+        print("Mouse Look & Buttons is on in ChaosGate: it does the keys and mouse inside the game (F8 mouse look, "
+              "F9 scroll zoom, your bindings), so the input helper isn't started"
+              + (" and the Wayland worker isn't needed" if backend == "evdev" else "")
+              + ". --helper-input starts the helper anyway. Ctrl+C here exits.", flush=True)
+        if is_wayland_worker_installed():
+            print(f"The Wayland input worker is still installed and isn't needed: "
+                  f"{companion_command('--uninstall-worker')} removes it.", flush=True)
+    else:
+        print(f"{which} key and mouse bindings are off (--no-{'wayland' if backend == 'evdev' else 'x11'}-input), so "
+              "the game starts without the input helper. Ctrl+C here exits.", flush=True)
     launcher = start_launcher(ctx)
     if launcher is None:
         print("Nothing to do: the bindings are off and --no-launch was given.", flush=True)
@@ -5735,7 +5983,9 @@ def first_run_steps(settings: Settings, runner: Runner | None, prefix: Path, ins
     steps.append(("dotnet48", ".NET Framework 4.8 for the official launcher", has_dotnet48(prefix),
                   companion_argv("--install-dotnet48")))
     backend = resolve_backend(settings.backend)
-    if backend == "x11":
+    if mod_input_on(settings, prefix):
+        pass  # Mouse Look & Buttons does the input in game: neither python-xlib nor the worker is needed
+    elif backend == "x11":
         steps.append(("xlib", "python-xlib for the X11 helper", xlib_location() is not None,
                       companion_argv("--install-xlib")))
     elif settings.wayland_input:
@@ -5853,6 +6103,7 @@ def chaosgate_report(prefix: Path, install: Path, folder: Path | None, runner: R
         rows.append(("ok" if p and p.enabled else "info", name,
                      f"{'on' if p and p.enabled else 'off' if p and p.installed else 'not installed'}: {what}",
                      "" if p and p.enabled else "install or switch it on in game: Insert, All plugins"))
+    rows.extend(mod_input_rows(prefix, home, launch_with, by_name.get(MOD_INPUT_PLUGIN.lower())))
     if chaosgate_ultrawide(home):
         aspect = read_game_settings(install).values.get("aspect_mode", "original")
         if aspect != "widescreen":
@@ -5869,6 +6120,39 @@ def chaosgate_report(prefix: Path, install: Path, folder: Path | None, runner: R
     if repos:
         rows.append(("info", "Third-party lists", ", ".join(repos), ""))
     return rows
+
+
+MOD_INPUT_ITEM = "Mouse Look & Buttons"
+MOD_INPUT_WORKER_ITEM = "Wayland worker (not needed)"
+
+
+def mod_input_rows(prefix: Path, home: Path, launch_with: str, plugin) -> list[tuple[str, str, str, str]]:
+    """The checks' rows for Xero's Mouse Look & Buttons: whether it does the input in game, and how to get it."""
+    item = MOD_INPUT_ITEM
+    if plugin is not None and plugin.enabled:
+        if launch_with != "chaosgate":
+            return [("warn", item, "on in ChaosGate, but Launch game uses the official launcher, so it doesn't load "
+                     "and the companion's input helper is used instead",
+                     companion_command("--save-only", "--launch-with", "chaosgate"))]
+        rows = [("ok", item, f"on{(' (' + plugin.version + ')') if plugin.version else ''}: mouse look (F8), scroll "
+                 "zoom (F9) and your bindings inside the game; the companion's input control outside the game (the "
+                 "X11 helper, the Wayland worker) is off", "")]
+        if is_wayland_worker_installed():
+            rows.append(("warn", MOD_INPUT_WORKER_ITEM, "the Wayland input worker is still installed; Mouse Look & "
+                         "Buttons does its job", f"{companion_command('--uninstall-worker')} (asks for your password)"))
+        return rows
+    if plugin is not None and plugin.installed:
+        return [("info", item, "installed but off (recommended: it does mouse look, scroll zoom and your bindings "
+                 "inside the game, on X11 and Wayland, with no helper or worker)",
+                 "switch it on in game: Insert, Installed, Mouse Look & Buttons")]
+    listed = any(normalize_repo_url(MOD_INPUT_LIST) == r for r in chaosgate_repos(home))
+    detail = ("not installed (recommended: mouse look, scroll zoom and your key and mouse bindings inside the game, on "
+              "X11 and Wayland, with no input helper, no worker and no password)")
+    if listed or (plugin is not None and plugin.listed):
+        return [("info", item, detail, "install it in game: Insert, All plugins, Mouse Look & Buttons")]
+    return [("info", item, detail, f"add Xero's plugin list ({MOD_INPUT_LIST}) with "
+             f"{companion_command('--chaosgate-add-repo', MOD_INPUT_LIST)}, then install it in game: Insert, All "
+             "plugins, Mouse Look & Buttons")]
 
 
 @dataclass
@@ -6980,6 +7264,65 @@ def ensure_wayland_worker_installed(interactive: bool) -> None:
         fail(f"Wayland worker installation failed (exit code {status}).")
 
 
+def wayland_worker_missing(settings: Settings, prefix: Path, interactive: bool) -> str:
+    """At launch on Wayland with the worker not installed: what to do instead of stopping.
+
+    "install" (installed now; the worker starts), "mod" (Mouse Look & Buttons switched back on in ChaosGate, which does
+    the input in game), "once" (this start without the Wayland input control) or "off" (the same, and the setting is
+    saved off for future starts; the GUI's Controls tab has it as "Wayland key and mouse bindings")."""
+    mod_off = (settings.launch_with == "chaosgate"
+               and mod_input_state(prefix, settings.launch_with, settings.chaosgate_dir) == "off")
+    helper = companion_path().parent / WORKER_SCRIPT_NAME
+    if not interactive:
+        if mod_off:
+            fail("Wayland input worker not installed, and Mouse Look & Buttons is installed but switched off in "
+                 f"ChaosGate. Switch it on in game (Insert), install the worker (sudo sh {shlex.quote(str(helper))} "
+                 "--install), or start without Wayland input: --no-input-once (this time) or --no-wayland-input "
+                 "(saved).")
+        fail(f"Wayland input worker not installed. Install it (sudo sh {shlex.quote(str(helper))} --install), or "
+             "start without Wayland input: --no-input-once (this time) or --no-wayland-input (saved).")
+
+    print(f"\nThe Wayland input worker is not installed ({WORKER_PATH}).", flush=True)
+    if mod_off:
+        print("Mouse Look & Buttons is installed in ChaosGate but switched off, so the companion would do the keys "
+              "and mouse itself, which on Wayland needs the worker.", flush=True)
+    options: list[tuple[str, str]] = []
+    if mod_off:
+        options.append(("mod", "Switch Mouse Look & Buttons back on and start (no worker needed)"))
+    if is_file(helper):
+        options.append(("install", "Install the Wayland worker now (password required at each launch)"))
+        options.append(("install-pw", "Install the Wayland worker with a scoped passwordless sudoers rule "
+                                      "(asks you to confirm)"))
+    options.append(("once", "Start without Wayland input handling, this time only"))
+    options.append(("off", "Start without Wayland input handling, and keep it off for future starts "
+                           "(Controls tab: Wayland key and mouse bindings, or --wayland-input, turns it back on)"))
+    options.append(("cancel", "Cancel and exit"))
+    key = options[prompt_choice("Choose an option:", [label for _k, label in options])][0]
+    if key == "cancel":
+        fail("Cancelled: the Wayland worker isn't installed.")
+    if key == "mod":
+        folder = find_chaosgate(prefix, settings.chaosgate_dir)
+        try:
+            if folder is None:
+                raise ValueError("ChaosGate wasn't found")
+            set_chaosgate_plugin_enabled(chaosgate_home(folder, prefix), MOD_INPUT_PLUGIN, True)
+        except (OSError, ValueError) as exc:
+            fail(f"Could not switch Mouse Look & Buttons on: {exc}")
+        print("Mouse Look & Buttons is switched on in ChaosGate.", flush=True)
+        return "mod"
+    if key == "off":
+        if update_saved_setting("wayland_input", False):
+            print(f"Saved: Wayland key and mouse bindings off ({CONFIG_PATH}). Turn them on again in the companion's "
+                  "Controls tab or with --wayland-input.", flush=True)
+        return "off"
+    if key == "once":
+        return "once"
+    status = run_worker_script(helper, "--install" if key == "install" else "--install-passwordless")
+    if status != 0 or not is_file(WORKER_PATH):
+        fail(f"Wayland worker installation failed (exit code {status}).")
+    return "install"
+
+
 def installed_worker_version() -> str | None:
     try:
         text = WORKER_PATH.read_text(encoding="utf-8", errors="replace")
@@ -7390,6 +7733,13 @@ def build_parser() -> argparse.ArgumentParser:
     controls.add_argument("--wayland-input", action=argparse.BooleanOptionalAction, default=None,
                           help="The same for the Wayland worker (default on). Off: no worker and no password "
                                "prompt; the game starts without the input helper on Wayland")
+    controls.add_argument("--helper-input", action="store_true",
+                          help="Start the input helper even when Xero's Mouse Look & Buttons plugin is on in "
+                               "ChaosGate (it normally does the keys and mouse in game, so the helper stays off). "
+                               "Not remembered")
+    controls.add_argument("--no-input-once", action="store_true",
+                          help="Start the game without the companion's input control this time only (no X11 helper, "
+                               "no Wayland worker), keeping your saved setting. Not remembered")
     controls.add_argument("--backend", choices=("auto", "x11", "evdev"), default=None,
                           help="Input backend: auto follows your session (default), x11 uses X11/XTEST, "
                                "evdev uses the Wayland input worker. auto is x11 on SteamOS and in gamescope")
@@ -7480,6 +7830,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Remove the menu entries, launcher wrapper and Steam shortcut")
     tools.add_argument("--reinstall-worker", action="store_true",
                        help=f"Reinstall the Wayland input worker (runs 'sudo sh {WORKER_SCRIPT_NAME} --reinstall')")
+    tools.add_argument("--uninstall-worker", action="store_true",
+                       help=f"Uninstall the Wayland input worker (runs 'sudo sh {WORKER_SCRIPT_NAME} --uninstall'); "
+                            "not needed while Xero's Mouse Look & Buttons plugin does the input in game")
     tools.add_argument("--remove-passwordless", action="store_true",
                        help=f"Remove the optional passwordless sudo rule for the Wayland worker (runs 'sudo sh "
                             f"{WORKER_SCRIPT_NAME} --remove-passwordless'); the worker then asks for your password "
@@ -7908,7 +8261,7 @@ def main(argv: list[str] | None = None) -> int:
     with contextlib.suppress(OSError, ToolError):
         for path in refresh_appimage_shortcuts():
             print(f"Updated for this AppImage: {path}", flush=True)
-    exclusive = [f for f in ("cleanup", "remove_shortcuts", "create_shortcuts", "reinstall_worker", "remove_passwordless",
+    exclusive = [f for f in ("cleanup", "remove_shortcuts", "create_shortcuts", "reinstall_worker", "uninstall_worker", "remove_passwordless",
                              "create_shortcut", "remove_shortcut", "list_shortcuts",
                              "show_defaults", "clear_defaults", "list_runners", "bind", "install_xlib",
                              "reset_bindings", "show_bindings", "check_files", "save_only", "probe_keys",
@@ -7981,13 +8334,22 @@ def main(argv: list[str] | None = None) -> int:
         handle_list_shortcuts(args.steam_path)
         return 0
     if args.reinstall_worker:
-        handle_worker_script_action("--reinstall-worker", "--reinstall")
+        if not mod_input_refuses(args, "--reinstall-worker"):
+            handle_worker_script_action("--reinstall-worker", "--reinstall")
+        return 0
+    if args.uninstall_worker:
+        if not is_wayland_worker_installed():
+            print("The Wayland input worker is not installed; nothing to do.")
+            return 0
+        handle_worker_script_action("--uninstall-worker", "--uninstall")
+        print("The Wayland input worker is uninstalled.")
         return 0
     if args.remove_passwordless:
         handle_worker_script_action("--remove-passwordless", "--remove-passwordless")
         return 0
     if args.install_xlib:
-        handle_install_xlib()
+        if not mod_input_refuses(args, "--install-xlib"):
+            handle_install_xlib()
         return 0
     if args.show_defaults:
         handle_show_defaults()
@@ -8107,8 +8469,18 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, stop_like_ctrl_c)
     try:
         backend = resolve_backend(settings.backend)
-        if not input_enabled(settings, backend):
-            run_game_only(ctx, backend)
+        by_mod = not args.helper_input and input_enabled(settings, backend) and mod_input_on(settings, prefix)
+        once = getattr(args, "no_input_once", False)
+        if by_mod or not input_enabled(settings, backend) or once:
+            run_game_only(ctx, backend, by_mod, once=once and not by_mod)
+        elif backend == "evdev" and not is_file(WORKER_PATH):
+            choice = wayland_worker_missing(settings, prefix, interactive)
+            if choice == "off":
+                remembered.pop("wayland_input", None)   # saved off now; a --wayland-input given doesn't undo it at exit
+            if choice in ("mod", "once", "off"):
+                run_game_only(ctx, backend, by_mod=choice == "mod", once=choice == "once")
+            else:
+                run_evdev(ctx, settings, interactive)
         elif backend == "evdev":
             run_evdev(ctx, settings, interactive)
         else:

@@ -1221,5 +1221,33 @@ left = rf.cleanup_leftovers(HOME / "no-steam")
 check("cleanup: a folder that still holds files is listed with a fix", any("notes.txt" in what and fix.startswith("rm -r")
       for what, fix in left), left)
 (rf.CONFIG_DIR / "notes.txt").unlink(); rf.CONFIG_DIR.rmdir()
+
+# The worker missing at launch on Wayland: switch Mouse Look on, install, start without once, or keep it off.
+_ws = rf.merge_settings(P.parse_args([]), {})
+_real = (rf.prompt_choice, rf.mod_input_state, rf.run_worker_script, rf.is_file)
+_labels = {}
+def _pick(word):
+    def choose(_title, items):
+        _labels["items"] = items
+        return next(i for i, t in enumerate(items) if word in t)
+    return choose
+rf.mod_input_state = lambda *_a: "missing"
+rf.prompt_choice = _pick("this time only")
+check("worker missing: start without it once", rf.wayland_worker_missing(_ws, HOME, True) == "once"
+      and not any("Mouse Look" in t for t in _labels["items"]))
+rf.prompt_choice = _pick("keep it off")
+check("worker missing: keep it off saves wayland_input off", rf.wayland_worker_missing(_ws, HOME, True) == "off"
+      and rf.load_saved_config().get("wayland_input") is False)
+rf.update_saved_setting("wayland_input", None)
+check("worker missing: --no-input-once is accepted and not remembered", P.parse_args(["--no-input-once"]).no_input_once
+      and "no_input_once" not in rf.REMEMBERED_OPTIONS)
+check("worker missing: without a terminal it says how to start without it",
+      raises(lambda: rf.wayland_worker_missing(_ws, HOME, False)))
+rf.mod_input_state = lambda *_a: "off"
+_wsc = dataclasses.replace(_ws, launch_with="chaosgate")
+rf.prompt_choice = _pick("Cancel")
+check("worker missing: Mouse Look switched off is offered first",
+      raises(lambda: rf.wayland_worker_missing(_wsc, HOME, True)) and "Mouse Look" in _labels["items"][0])
+rf.prompt_choice, rf.mod_input_state, rf.run_worker_script, rf.is_file = _real
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)

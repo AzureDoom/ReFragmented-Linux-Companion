@@ -12,7 +12,7 @@ the game or root.
 
 Everything runs inside a throwaway home folder, like the other test scripts.
 """
-import argparse, hashlib, importlib.util, json, os, socket, stat, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, importlib.util, json, os, shutil, socket, stat, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -311,6 +311,61 @@ check("plugins: only installed ones", raises(lambda: rf.set_chaosgate_plugin_ena
 check("plugins: a folder without plugin.json shows its problem",
       "missing" in {p.name: p for p in rf.list_chaosgate_plugins(gate, home)}["Broken"].problem)
 
+# Mouse Look & Buttons does the input in game: the helper stays off only while it is installed and on, via ChaosGate.
+from types import SimpleNamespace
+via_gate = SimpleNamespace(launch_with="chaosgate", chaosgate_dir=gate)
+check("mod input: not installed", not rf.mod_input_on(via_gate, prefix))
+plugin_dir(home / "plugins", "MouseLook")
+check("mod input: installed but off", not rf.mod_input_on(via_gate, prefix))
+rf.set_chaosgate_plugin_enabled(home, "MouseLook", True)
+check("mod input: installed and on", rf.mod_input_on(via_gate, prefix))
+check("mod input: not when the game starts without ChaosGate",
+      not rf.mod_input_on(SimpleNamespace(launch_with="official", chaosgate_dir=gate), prefix))
+check("mod input: listed with Xero's mods", rf.xero_mod("mouselook").display == "Mouse Look & Buttons")
+check("mod input: states", rf.mod_input_state(prefix, "chaosgate", gate) == "on"
+      and rf.mod_input_state(prefix, "official", gate) == "official"
+      and rf.mod_input_state(prefix / "nowhere", "chaosgate", prefix / "nowhere") == "no-chaosgate")
+mouse = lambda: {p.name.lower(): p for p in rf.list_chaosgate_plugins(gate, home)}.get("mouselook")
+real_worker = rf.is_wayland_worker_installed
+rf.is_wayland_worker_installed = lambda: False
+rows = rf.mod_input_rows(prefix, home, "chaosgate", mouse())
+check("mod input check: on, the companion's input off", [r[0] for r in rows] == ["ok"] and "input control" in rows[0][2])
+rf.is_wayland_worker_installed = lambda: True
+rows = rf.mod_input_rows(prefix, home, "chaosgate", mouse())
+check("mod input check: an installed worker is offered for removal",
+      rows[-1][:2] == ("warn", rf.MOD_INPUT_WORKER_ITEM) and "--uninstall-worker" in rows[-1][3])
+rf.is_wayland_worker_installed = lambda: False
+rows = rf.mod_input_rows(prefix, home, "official", mouse())
+check("mod input check: on but not loaded with the official launcher", rows[0][0] == "warn" and "--launch-with" in rows[0][3])
+check("mod input: the X11 and Wayland checks need nothing with it",
+      all(c.status != "error" for c in rf.backend_checklist("evdev", by_mod=True))
+      and any("neither" in c.detail for c in rf.backend_checklist("evdev", by_mod=True)))
+# The input setup commands say why they aren't needed, unless --helper-input.
+real_resolve = rf.resolve_paths_quietly
+rf.resolve_paths_quietly = lambda _a: (via_gate, None, prefix, prefix)
+check("mod input: --reinstall-worker refused while it does the input",
+      rf.mod_input_refuses(SimpleNamespace(helper_input=False), "--reinstall-worker"))
+check("mod input: ...but not with --helper-input", not rf.mod_input_refuses(SimpleNamespace(helper_input=True), "--x"))
+rf.resolve_paths_quietly = real_resolve
+rf.set_chaosgate_plugin_enabled(home, "MouseLook", False)
+rows = rf.mod_input_rows(prefix, home, "chaosgate", mouse())
+check("mod input check: installed but off is recommended", rows[0][0] == "info" and "Insert, Installed" in rows[0][3])
+shutil.rmtree(home / "plugins/MouseLook")
+rows = rf.mod_input_rows(prefix, home, "chaosgate", mouse())
+check("mod input check: not installed recommends Xero's repo.json",
+      "recommended" in rows[0][2] and rf.MOD_INPUT_LIST in rows[0][3] and "--chaosgate-add-repo" in rows[0][3]
+      and rf.MOD_INPUT_LIST == "https://raw.githubusercontent.com/XeroOmega/ChaosGateMods-repo/main/repo.json")
+rf.add_chaosgate_repo(home, rf.MOD_INPUT_LIST)
+rows = rf.mod_input_rows(prefix, home, "chaosgate", mouse())
+check("mod input check: with the list added, install it in game", "All plugins" in rows[0][3]
+      and "--chaosgate-add-repo" not in rows[0][3])
+rf.remove_chaosgate_repo(home, rf.MOD_INPUT_LIST)
+rf.is_wayland_worker_installed = real_worker
+notes = home / "notices-test.json"
+check("notices: unseen at first", not rf.notice_seen("mod-input", notes))
+rf.mark_notice_seen("mod-input", notes)
+check("notices: seen once marked, others not", rf.notice_seen("mod-input", notes) and not rf.notice_seen("x", notes))
+
 # ChaosGate's official list: what the in-game plugin manager offers before anything is installed.
 listed = lambda name, **extra: {"InternalName": name, "Name": name + " (list)", "Version": "2.0.0", "ApiLevel": 21,
                                 "Author": "ChaosGate", "Description": "from the list", **extra}
@@ -420,13 +475,82 @@ release = make_zip(HOME / "ChaosGate-0.8.37.zip", {"ChaosGate.exe": version_blob
                                                    "data/default.json": b"{}", "data/plugins.json": b"{}"})
 (gate / "overlay").mkdir()
 (gate / "overlay/old.dll").write_bytes(b"old")
+(gate / "notes.txt").write_text("mine")
 print(rf.install_chaosgate(gate, install, zip_file=release))
-check("install: program files replaced", rf.chaosgate_version(gate) == "0.8.37" and (gate / "overlay/x.dll").exists()
-      and not (gate / "overlay/old.dll").exists())
+check("install: program files replaced", rf.chaosgate_version(gate) == "0.8.37" and (gate / "overlay/x.dll").exists())
+check("install: files the release doesn't have are kept", (gate / "overlay/old.dll").read_bytes() == b"old"
+      and (gate / "notes.txt").read_text() == "mine")
+check("install: no staging or backup folders left", [p.name for p in gate.iterdir() if p.name.startswith(".")] == []
+      and [p.name for p in gate.parent.iterdir() if p.name.startswith(".ChaosGate")] == [])
 check("install: data kept", json.loads((home / "plugins.json").read_text()) != {} and (home / "launcher.json").exists()
       and (home / "default.json").exists() and (gate / "plugins-available/HdPack").exists())
 check("install: never into the game folder", raises(lambda: rf.install_chaosgate(install / "ChaosGate", install,
                                                                                    zip_file=release), rf.ToolError))
+check("install: never the game folder itself", raises(lambda: rf.install_chaosgate(install, install, zip_file=release),
+                                                       rf.ToolError))
+check("install: never a folder the game folder is in", raises(lambda: rf.install_chaosgate(
+    install.parent, install, zip_file=release), rf.ToolError) and rf.chaosgate_target_problem(
+    install.parent.parent, install) != "" and not (install.parent / "ChaosGate.exe").exists())
+other = HOME / "Documents"
+(other / "sub").mkdir(parents=True)
+(other / "letter.txt").write_text("keep")
+(other / "sub/overlay").mkdir()
+check("install: refuses a folder with other things in it", raises(lambda: rf.install_chaosgate(
+    other, install, zip_file=release), rf.ToolError) and sorted(p.name for p in other.iterdir()) == ["letter.txt", "sub"])
+check("install: refuses a folder inside one with other things", raises(lambda: rf.install_chaosgate(
+    other / "sub", install, zip_file=release), rf.ToolError) and not (other / "sub/ChaosGate.exe").exists())
+(HOME / "fake").mkdir()
+(HOME / "fake/ChaosGate.exe").write_text("not a program")
+(HOME / "fake/a.txt").write_text("x")
+check("install: a ChaosGate.exe that isn't a program doesn't count", rf.chaosgate_target_problem(HOME / "fake", install) != "")
+(HOME / "empty").mkdir()
+rf.install_chaosgate(HOME / "empty", install, zip_file=release)
+check("install: into an empty folder", rf.chaosgate_version(HOME / "empty") == "0.8.37"
+      and [p.name for p in (HOME / "empty").iterdir() if p.name.startswith(".")] == [])
+rf.install_chaosgate(HOME / "new/ChaosGate", install, zip_file=release)
+check("install: into a new folder", rf.chaosgate_version(HOME / "new/ChaosGate") == "0.8.37"
+      and [p.name for p in (HOME / "new").iterdir()] == ["ChaosGate"])
+# An update that fails halfway is undone.
+upd = HOME / "upd"
+rf.install_chaosgate(upd, install, zip_file=release)
+(upd / "overlay/x.dll").write_bytes(b"before")
+newer = make_zip(HOME / "ChaosGate-0.8.38.zip", {"ChaosGate.exe": version_blob("0.8.38"), "overlay/x.dll": b"2",
+                                                 "overlay/y.dll": b"new", "zz/last.dll": b"z"})
+real_put, calls = rf._StagedUpdate.put, []
+
+
+def failing_put(self, source, relative, keep):
+    calls.append(relative)
+    if len(calls) == 3:
+        raise OSError(28, "No space left on device")
+    real_put(self, source, relative, keep)
+
+
+rf._StagedUpdate.put = failing_put
+check("update: a failure halfway is reported", raises(lambda: rf.install_chaosgate(upd, install, zip_file=newer),
+                                                      rf.ToolError))
+rf._StagedUpdate.put = real_put
+check("update: a failure halfway puts everything back", rf.chaosgate_version(upd) == "0.8.37"
+      and (upd / "overlay/x.dll").read_bytes() == b"before" and not (upd / "overlay/y.dll").exists()
+      and not (upd / "zz").exists() and [p.name for p in upd.iterdir() if p.name.startswith(".")] == [])
+(upd / "zz").mkdir()
+(upd / "zz/last.dll").mkdir()
+check("update: a folder in a file's place stops it before any change", raises(
+    lambda: rf.install_chaosgate(upd, install, zip_file=newer), rf.ToolError) and rf.chaosgate_version(upd) == "0.8.37"
+      and (upd / "zz/last.dll").is_dir())
+(upd / "zz/last.dll").rmdir()
+(upd / "zz").rmdir()
+outside = HOME / "outside"
+outside.mkdir()
+shutil.move(str(upd / "overlay"), str(HOME / "overlay-was"))
+(upd / "overlay").symlink_to(outside)
+check("update: never writes through a link out of the folder", raises(
+    lambda: rf.install_chaosgate(upd, install, zip_file=newer), rf.ToolError) and list(outside.iterdir()) == [])
+(upd / "overlay").unlink()
+shutil.move(str(HOME / "overlay-was"), str(upd / "overlay"))
+rf.install_chaosgate(upd, install, zip_file=newer)
+check("update: then goes through", rf.chaosgate_version(upd) == "0.8.38" and (upd / "overlay/y.dll").exists()
+      and (upd / "data/default.json").exists())
 check("install: a zip without ChaosGate.exe is refused", raises(lambda: rf.install_chaosgate(
     HOME / "g2", install, zip_file=make_zip(HOME / "x.zip", {"readme.txt": b""})), rf.ToolError))
 data = release.read_bytes()
@@ -574,6 +698,9 @@ check("mods: names case-insensitive", rf.xero_mod("hudeditor").name == "HudEdito
 states = {s.mod.name: s for s in rf.xero_mod_states(mgate, mhome)}
 check("mods: installed and enabled read", states["HudEditor"].installed and states["HudEditor"].enabled
       and not states["UiSuite"].installed)
+check("mods: Virtual Hitboxes (merged) follows the HUD Layout Editor, commands to its own folder",
+      states["VirtualHitboxes"].installed and states["VirtualHitboxes"].enabled
+      and states["VirtualHitboxes"].config == mhome / "pluginConfigs/VirtualHitboxes")
 cmd_path = rf.send_mod_command(mhome, rf.xero_mod("HudEditor"), "ToggleEditor")
 sent = json.loads(cmd_path.read_text())
 check("mods: command file", cmd_path == mhome / "pluginConfigs/HudEditor/companion-command.json"
